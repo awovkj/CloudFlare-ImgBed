@@ -1,5 +1,6 @@
 import { purgeCFCache } from "../../../utils/purgeCache.js";
 import { addFileToIndex } from "../../../utils/indexManager.js";
+import { requireIndexMutation } from "../../../utils/indexMutation.js";
 import { getDatabase } from "../../../utils/databaseAdapter.js";
 import { mergeTags, validateTag } from "../../../utils/tagHelpers.js";
 import { cleanPersistedMetadata } from "../../../utils/metadata/metadataSecurity.js";
@@ -180,8 +181,10 @@ async function handleUpdateTags(context, db, fileId, hostname) {
         const cdnUrl = `https://${hostname}/file/${fileId}`;
         waitUntil(purgeCFCache(context.env, cdnUrl));
 
-        // Update file index asynchronously
-        waitUntil(addFileToIndex(context, fileId, metadata));
+        await requireIndexMutation(
+            addFileToIndex(context, fileId, metadata),
+            `updating tags for ${fileId}`
+        );
 
         return new Response(JSON.stringify({
             success: true,

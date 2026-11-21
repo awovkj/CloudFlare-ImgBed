@@ -1,6 +1,10 @@
 import { batchRemoveFilesFromIndex } from '../../../utils/indexManager.js';
+import { requireIndexMutation } from '../../../utils/indexMutation.js';
 import { mapConcurrent, normalizeBatchFileIds } from '../../../utils/deleteBatch.js';
-import { deleteStoredFile } from '../../../utils/deleteFile.js';
+import {
+    finalizeStoredFileDeletion,
+    prepareStoredFileDeletion,
+} from '../../../utils/deleteFile.js';
 
 const MAX_BATCH_SIZE = 500;
 const DELETE_CONCURRENCY = 10;
@@ -27,19 +31,46 @@ export async function onRequest(context) {
         const results = await mapConcurrent(fileIds, DELETE_CONCURRENCY, async (fileId) => {
             try {
                 const cdnUrl = `${url.origin}/file/${fileId.split('/').map(encodeURIComponent).join('/')}`;
-                const success = await deleteStoredFile(context.env, fileId, cdnUrl, url);
-                return { fileId, success, error: success ? '' : 'Delete file failed' };
+                const prepared = await prepareStoredFileDeletion(context.env, fileId);
+                return {
+                    fileId,
+                    cdnUrl,
+                    success: prepared.success,
+                    metadataPresent: prepared.metadataPresent,
+                    error: prepared.success ? '' : 'Delete file failed',
+                };
             } catch (err) {
                 console.error('Batch file deletion failed:', err);
-                return { fileId, success: false, error: 'Delete file failed' };
+                return { fileId, success: false, metadataPresent: true, error: 'Delete file failed' };
             }
         });
 
-        const deleted = results.filter((item) => item.success).map((item) => item.fileId);
-        const failed = results.filter((item) => !item.success).map(({ fileId, error }) => ({ fileId, error }));
-        if (deleted.length > 0) {
-            context.waitUntil(batchRemoveFilesFromIndex(context, deleted));
+        const prepared = results.filter((item) => item.success);
+        if (prepared.length > 0) {
+            await requireIndexMutation(
+                batchRemoveFilesFromIndex(context, prepared.map(item => item.fileId)),
+                `batch deleting ${prepared.length} files`
+            );
         }
+
+        const finalized = await mapConcurrent(prepared, DELETE_CONCURRENCY, async (item) => {
+            if (!item.metadataPresent) return { ...item, finalized: true };
+            const finalized = await finalizeStoredFileDeletion(
+                context.env,
+                item.fileId,
+                item.cdnUrl,
+                url,
+            );
+            return { ...item, finalized };
+        });
+        const successful = finalized.filter(item => item.finalized);
+        const deleted = successful.map((item) => item.fileId);
+        const failed = [
+            ...results.filter((item) => !item.success)
+                .map(({ fileId, error }) => ({ fileId, error })),
+            ...finalized.filter(item => !item.finalized)
+                .map(({ fileId }) => ({ fileId, error: 'Delete metadata failed' })),
+        ];
         return jsonResponse({ success: failed.length === 0, deleted, failed });
     } catch (error) {
         return jsonResponse({ success: false, error: error.message }, 400);

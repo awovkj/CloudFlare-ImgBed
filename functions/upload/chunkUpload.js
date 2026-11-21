@@ -33,6 +33,9 @@ const DEFAULT_UPLOAD_SESSION_TTL_SECONDS = 6 * 60 * 60;
 const CHAT_UPLOAD_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 const CHAT_UPLOAD_SESSION_TTL_SECONDS = 24 * 60 * 60;
 export const TELEGRAM_LARGE_FILE_CONCURRENCY = 4;
+export const TELEGRAM_LARGE_METADATA_WRITE_ATTEMPTS = 3;
+export const TELEGRAM_CHUNK_CLEANUP_MAX_ATTEMPTS = 2;
+export const TELEGRAM_CHUNK_CLEANUP_MAX_CALLS = 8;
 const CLEANUP_DELETE_CONCURRENCY = 8;
 const CLEANUP_SESSION_STATUSES = new Set(['initialized', 'merging', 'waiting_chunks', 'merge_success', 'merge_failed']);
 
@@ -2088,6 +2091,135 @@ export async function forceCleanupUpload(context, uploadId, totalChunks, options
 }
 
 /* ======= 单个大文件大文件分块上传到Telegram ======= */
+function isTelegramMessageAlreadyGone(error) {
+    const description = String(error?.description || error?.message || '').toLowerCase();
+    return Number(error?.status) === 400 && description.includes('message to delete not found');
+}
+
+function normalizePositiveInteger(value, fallback, maximum) {
+    const number = Number(value);
+    if (!Number.isSafeInteger(number) || number <= 0) return fallback;
+    return Math.min(number, maximum);
+}
+
+/**
+ * Remove accepted Telegram chunk messages in reverse acceptance order. This
+ * cleanup runs only on a failed upload and has both per-message and total-call
+ * budgets so a large file cannot turn one failed request into an unbounded
+ * burst of Telegram API calls.
+ */
+export async function deleteTelegramChunkMessages(receipts = [], options = {}) {
+    const maxAttempts = normalizePositiveInteger(
+        options.maxAttempts,
+        TELEGRAM_CHUNK_CLEANUP_MAX_ATTEMPTS,
+        5,
+    );
+    const maxCalls = normalizePositiveInteger(
+        options.maxCalls,
+        TELEGRAM_CHUNK_CLEANUP_MAX_CALLS,
+        20,
+    );
+    const deleteMessage = options.deleteMessage || (async receipt => {
+        const telegramAPI = new TelegramAPI(receipt.tgBotToken, receipt.tgProxyUrl || '');
+        return telegramAPI.deleteMessage(receipt.tgChatId, receipt.messageId);
+    });
+
+    const removed = [];
+    const failed = [];
+    let unattempted = [];
+    let deleteCalls = 0;
+
+    for (let position = receipts.length - 1; position >= 0; position -= 1) {
+        const receipt = receipts[position] || {};
+        const chunkIndex = Number.isSafeInteger(receipt.chunkIndex) ? receipt.chunkIndex : null;
+
+        if (receipt.messageId === null || receipt.messageId === undefined || receipt.messageId === '') {
+            failed.push({
+                chunkIndex,
+                messageId: receipt.messageId ?? null,
+                attempts: 0,
+                status: null,
+                error: 'Telegram did not return a message id',
+            });
+            continue;
+        }
+
+        if (deleteCalls >= maxCalls) {
+            unattempted = receipts.slice(0, position + 1).map(item => ({
+                chunkIndex: Number.isSafeInteger(item?.chunkIndex) ? item.chunkIndex : null,
+                messageId: item?.messageId ?? null,
+            }));
+            break;
+        }
+
+        let lastError = null;
+        let attempts = 0;
+        let removedSuccessfully = false;
+
+        while (attempts < maxAttempts && deleteCalls < maxCalls) {
+            attempts += 1;
+            deleteCalls += 1;
+            try {
+                await deleteMessage(receipt);
+                removedSuccessfully = true;
+                break;
+            } catch (error) {
+                lastError = error;
+                if (isTelegramMessageAlreadyGone(error)) {
+                    removedSuccessfully = true;
+                    break;
+                }
+                if (!isTelegramRetryableError(error)) {
+                    break;
+                }
+            }
+        }
+
+        if (removedSuccessfully) {
+            removed.push({ chunkIndex, messageId: receipt.messageId });
+        } else {
+            failed.push({
+                chunkIndex,
+                messageId: receipt.messageId,
+                attempts,
+                status: Number(lastError?.status) || null,
+                error: lastError?.description || lastError?.message || 'Telegram message deletion failed',
+            });
+        }
+    }
+
+    return {
+        complete: unattempted.length === 0 && failed.length === 0,
+        deleteCalls,
+        removed,
+        failed,
+        unattempted,
+    };
+}
+
+export async function persistTelegramLargeFileMetadata(db, fullId, chunksData, metadata) {
+    cleanPersistedMetadataInPlace(metadata);
+    let lastWriteError = null;
+
+    for (let attempt = 1; attempt <= TELEGRAM_LARGE_METADATA_WRITE_ATTEMPTS; attempt += 1) {
+        try {
+            await db.put(fullId, chunksData, { metadata });
+            return { attempts: attempt };
+        } catch (error) {
+            lastWriteError = error;
+        }
+    }
+
+    const persistenceError = new Error(
+        `Telegram large-file metadata persistence failed after ${TELEGRAM_LARGE_METADATA_WRITE_ATTEMPTS} attempts`,
+    );
+    persistenceError.name = 'TelegramLargeFileMetadataPersistenceError';
+    persistenceError.code = 'TELEGRAM_LARGE_FILE_METADATA_PERSIST_FAILED';
+    persistenceError.attempts = TELEGRAM_LARGE_METADATA_WRITE_ATTEMPTS;
+    persistenceError.cause = lastWriteError;
+    throw persistenceError;
+}
+
 export async function uploadLargeFileToTelegram(context, file, fullId, metadata, fileName, fileType, returnLink, tgBotToken, tgChatId, tgChannel) {
     const { env, waitUntil } = context;
     const db = getDatabase(env);
@@ -2102,6 +2234,8 @@ export async function uploadLargeFileToTelegram(context, file, fullId, metadata,
 
     const chunks = new Array(totalChunks);
     const uploadedChunks = [];
+    const acceptedMessages = [];
+    let metadataPersisted = false;
 
     try {
         let nextChunkIndex = 0;
@@ -2149,6 +2283,10 @@ export async function uploadLargeFileToTelegram(context, file, fullId, metadata,
                     totalChunks
                 );
 
+                if (chunkUploadResult.acceptedMessage) {
+                    acceptedMessages.push(chunkUploadResult.acceptedMessage);
+                }
+
                 if (!chunkUploadResult.success) {
                     uploadFailure = new Error(chunkUploadResult.error || `Failed to upload chunk ${i + 1}/${totalChunks} after retries`);
                     return;
@@ -2167,6 +2305,7 @@ export async function uploadLargeFileToTelegram(context, file, fullId, metadata,
                     fileId: chunkInfo.file_id,
                     size: chunkInfo.file_size,
                     fileName: chunkFileName,
+                    messageId: chunkUploadResult.acceptedMessage?.messageId ?? null,
                     tgChannel: chunkChannel.name,
                     tgBotToken: chunkBotToken,
                     tgChatId: chunkChatId,
@@ -2177,9 +2316,13 @@ export async function uploadLargeFileToTelegram(context, file, fullId, metadata,
             }
         };
 
-        await Promise.all(
+        const workerResults = await Promise.allSettled(
             Array.from({ length: workerCount }, () => uploadChunkWorker())
         );
+        const rejectedWorker = workerResults.find(result => result.status === 'rejected');
+        if (rejectedWorker) {
+            uploadFailure = uploadFailure || rejectedWorker.reason;
+        }
 
         if (uploadFailure) {
             throw uploadFailure;
@@ -2218,8 +2361,8 @@ export async function uploadLargeFileToTelegram(context, file, fullId, metadata,
         }
 
         // 写入最终的数据库记录，分片信息作为value
-        cleanPersistedMetadataInPlace(metadata);
-        await db.put(fullId, chunksData, { metadata });
+        await persistTelegramLargeFileMetadata(db, fullId, chunksData, metadata);
+        metadataPersisted = true;
 
         // 异步结束上传
         waitUntil(endUpload(context, fullId, metadata));
@@ -2227,7 +2370,39 @@ export async function uploadLargeFileToTelegram(context, file, fullId, metadata,
         return createUploadJsonResponse(await buildUploadResults(context, returnLink));
 
     } catch (error) {
-        return createResponse(`Telegram Channel Error: Large file upload failed - ${error.message}`, { status: 500 });
+        let cleanup = null;
+        if (!metadataPersisted && acceptedMessages.length > 0) {
+            cleanup = await deleteTelegramChunkMessages(acceptedMessages);
+            error.telegramChunkCleanup = cleanup;
+            if (!cleanup.complete) {
+                error.code = 'TELEGRAM_LARGE_FILE_CLEANUP_INCOMPLETE';
+            }
+        }
+        error.metadataPersisted = metadataPersisted;
+
+        console.error('Telegram large file upload failed:', {
+            code: error.code || 'TELEGRAM_LARGE_FILE_UPLOAD_FAILED',
+            message: error.message,
+            metadataPersisted,
+            acceptedMessages: acceptedMessages.length,
+            cleanup: cleanup ? {
+                complete: cleanup.complete,
+                deleteCalls: cleanup.deleteCalls,
+                removed: cleanup.removed.length,
+                failed: cleanup.failed.length,
+                unattempted: cleanup.unattempted.length,
+            } : null,
+        });
+
+        const cleanupSummary = cleanup
+            ? cleanup.complete
+                ? `; removed ${cleanup.removed.length} accepted Telegram chunk(s)`
+                : `; Telegram chunk cleanup incomplete (removed ${cleanup.removed.length}, failed ${cleanup.failed.length}, unattempted ${cleanup.unattempted.length})`
+            : '';
+        return createResponse(
+            `Telegram Channel Error: Large file upload failed - ${error.message}${cleanupSummary}`,
+            { status: 500 },
+        );
     }
 }
 
@@ -2295,14 +2470,40 @@ async function uploadChunkToTelegramWithRetry(tgBotToken, tgChatId, tgProxyUrl, 
                 throw new Error(response.description || 'Telegram API error');
             }
 
+            const acceptedMessage = {
+                chunkIndex,
+                messageId: response?.result?.message_id ?? null,
+                tgBotToken,
+                tgChatId,
+                tgProxyUrl,
+            };
             const fileInfo = tgAPI.getFileInfo(response);
             if (!fileInfo) {
-                throw new Error('Failed to extract file info from response');
+                return {
+                    success: false,
+                    error: `Chunk ${chunkIndex + 1} was accepted by Telegram but its file info was invalid`,
+                    acceptedMessage,
+                };
+            }
+            if (!fileInfo.file_id || !fileInfo.file_size) {
+                return {
+                    success: false,
+                    error: `Chunk ${chunkIndex + 1} was accepted by Telegram but its file info was incomplete`,
+                    acceptedMessage,
+                };
+            }
+            if (acceptedMessage.messageId === null) {
+                return {
+                    success: false,
+                    error: `Chunk ${chunkIndex + 1} was accepted by Telegram without a message id`,
+                    acceptedMessage,
+                };
             }
 
             return {
                 success: true,
-                fileInfo
+                fileInfo,
+                acceptedMessage,
             };
 
         } catch (error) {

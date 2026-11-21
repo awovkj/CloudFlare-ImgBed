@@ -1,4 +1,5 @@
 import { addFileToIndex } from '../../../utils/indexManager.js';
+import { requireIndexMutation } from '../../../utils/indexMutation.js';
 import { getDatabase } from '../../../utils/databaseAdapter.js';
 import { buildFileMetadataForManagement } from '../../../utils/metadata/metadataView.js';
 import { cleanPersistedMetadata } from '../../../utils/metadata/metadataSecurity.js';
@@ -12,7 +13,7 @@ const corsHeaders = {
 };
 
 export async function onRequest(context) {
-    const { request, env, params, waitUntil } = context;
+    const { request, env, params } = context;
 
     // OPTIONS 预检请求
     if (request.method === 'OPTIONS') {
@@ -100,8 +101,10 @@ export async function onRequest(context) {
         // 保存更新后的 metadata
         await db.put(fileId, fileData.value, { metadata: metadataToSave });
 
-        // 更新索引
-        waitUntil(addFileToIndex(context, fileId, metadataToSave));
+        await requireIndexMutation(
+            addFileToIndex(context, fileId, metadataToSave),
+            `updating metadata for ${fileId}`
+        );
 
         return new Response(JSON.stringify({
             success: true,

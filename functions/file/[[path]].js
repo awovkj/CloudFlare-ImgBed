@@ -23,9 +23,18 @@ import {
     resolveWebDAVCredentials,
 } from '../utils/metadata/channelCredentials.js';
 import { buildCdnFileUrl } from '../utils/metadata/metadataView.js';
+import { readFileWithCache, storeFileInCache } from '../utils/fileCache.js';
 
 
 export async function onRequest(context) {
+    const response = await serveFile(context);
+    if (context.cacheFileId && context.cacheFileRecord) {
+        storeFileInCache(context, context.cacheFileId, context.cacheFileRecord, response);
+    }
+    return response;
+}
+
+async function serveFile(context) {
     const { request, env, params } = context;
 
     if (request.method !== 'GET' && request.method !== 'HEAD') {
@@ -55,11 +64,12 @@ export async function onRequest(context) {
     // Fetch security config, admin-preview auth and file record in parallel
     // (independent KV round-trips on the hot file-serving path)
     const securityConfigPromise = fetchSecurityConfig(env);
-    const [securityConfig, fileAccess, imgRecord] = await Promise.all([
+    const [securityConfig, fileAccess, fileSource] = await Promise.all([
         securityConfigPromise,
         buildFileAccessContext(context, securityConfigPromise),
-        db.getWithMetadata(fileId),
+        readFileWithCache(context, fileId, db),
     ]);
+    const imgRecord = fileSource.record;
     context.securityConfig = securityConfig;
     // 若上游已设置 fileAccess（如 /temp/{token} 转发），保留之；否则使用本次构建的结果
     if (!context.fileAccess) {
@@ -72,11 +82,13 @@ export async function onRequest(context) {
 
     // 临时链接访问跳过域名白名单检查（链接本身即是访问凭据）
     if (!context.skipDomainCheck && !isDomainAllowed(context)) {
+        fileSource.response?.body?.cancel().catch(() => {});
         const blocked = await returnBlockImg(url);
         return request.method === 'HEAD' ? new Response(null, blocked) : blocked;
     }
 
     if (!imgRecord || (imgRecord.value === null && imgRecord.metadata === null)) {
+        fileSource.response?.body?.cancel().catch(() => {});
         return new Response('Error: Image Not Found', { status: 404, headers: { 'Cache-Control': 'no-store' } });
     }
 
@@ -95,7 +107,18 @@ export async function onRequest(context) {
     // 妫€鏌ユ枃浠跺彲璁块棶鐘舵€?
     let accessRes = await returnWithCheck(context, imgRecord);
     if (accessRes.status !== 200) {
+        fileSource.response?.body?.cancel().catch(() => {});
         return request.method === 'HEAD' ? new Response(null, accessRes) : accessRes;
+    }
+
+    context.cacheFileId = fileId;
+    context.cacheFileRecord = imgRecord;
+    context.fileCacheBodyHit = Boolean(fileSource.response);
+    context.fileCacheMetadataHit = fileSource.metadataFromCache === true;
+    if (fileSource.response) {
+        const headers = new Headers(fileSource.response.headers);
+        setCommonHeaders(headers, encodedFileName, fileType, getFileCacheControl(context), getFileHeaderOptions(context));
+        return new Response(fileSource.response.body, { status: 200, headers });
     }
 
     /* Cloudflare R2娓犻亾 */

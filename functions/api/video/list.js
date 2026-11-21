@@ -1,6 +1,11 @@
 import { readIndex } from '../../utils/indexManager.js';
 import { fetchOthersConfig } from '../../utils/sysConfig.js';
 import { userAuthCheck } from '../../utils/auth/userAuth.js';
+import {
+    buildVideoCompanionIds,
+    cleanDisplayName,
+    queryVideoIndexPage,
+} from '../../utils/mediaIndexQuery.js';
 
 const corsHeaders = {
     'Access-Control-Allow-Origin': '*',
@@ -8,16 +13,6 @@ const corsHeaders = {
     'Access-Control-Allow-Headers': 'Content-Type',
     'Access-Control-Max-Age': '86400',
 };
-
-/**
- * 清理视频显示名：去除常见数字前缀
- */
-function cleanDisplayName(name) {
-    return name
-        .replace(/^\d+[\s._\-]+/, '')
-        .replace(/^\s*-\s*/, '')
-        .trim() || name;
-}
 
 export async function onRequest(context) {
     const { request, env } = context;
@@ -61,72 +56,85 @@ export async function onRequest(context) {
             videoDir += '/';
         }
 
-        // 只读取视频文件（使用 fileType 过滤减少返回数据量）
-        const videoResult = await readIndex(context, {
+        const paginationRequested =
+            url.searchParams.has('page') || url.searchParams.has('pageSize');
+        const page = Math.max(1, parseInt(url.searchParams.get('page')) || 1);
+        const pageSize = Math.min(
+            200,
+            Math.max(1, parseInt(url.searchParams.get('pageSize')) || 50)
+        );
+        const indexedPage = await queryVideoIndexPage(context, {
             directory: videoDir,
-            start: 0,
-            count: -1,
-            includeSubdirFiles: true,
-            accessStatus: 'normal',
-            fileType: 'video',
+            paginated: paginationRequested,
+            page,
+            pageSize,
         });
 
-        if (!videoResult.success) {
-            return new Response(JSON.stringify({
-                error: 'Failed to load index',
-                message: 'Index loading failed, please try again later'
-            }), {
-                status: 500,
-                headers: { 'Content-Type': 'application/json', ...corsHeaders }
-            });
-        }
+        let videoFiles;
+        let totalCount;
+        let totalPages;
+        let fileMap;
 
-        const videoFiles = videoResult.files || [];
-
-        // 收集视频文件所在目录和基名，用于查找字幕/封面
-        const neededLookups = new Set();
-        for (const file of videoFiles) {
-            const parts = file.id.split('/');
-            const fileName = parts.pop();
-            const dir = parts.join('/');
-            const baseName = fileName.replace(/\.[^/.]+$/, '');
-            // 字幕
-            for (const ext of ['.vtt', '.srt', '.ass']) {
-                neededLookups.add(`${dir}/${baseName}${ext}`.toLowerCase());
-            }
-            // 同名封面
-            for (const ext of ['.jpg', '.jpeg', '.png', '.webp']) {
-                neededLookups.add(`${dir}/${baseName}${ext}`.toLowerCase());
-            }
-            // 通用封面
-            for (const cname of ['cover', 'poster', 'thumb', 'folder']) {
-                for (const ext of ['.jpg', '.jpeg', '.png', '.webp']) {
-                    neededLookups.add(`${dir}/${cname}${ext}`.toLowerCase());
-                }
-            }
-        }
-
-        // 读取非视频文件（字幕、封面等）用于匹配，失败时静默跳过
-        let fileMap = new Map();
-        try {
-            const companionResult = await readIndex(context, {
+        if (indexedPage) {
+            videoFiles = indexedPage.files;
+            totalCount = indexedPage.totalCount;
+            totalPages = indexedPage.totalPages;
+            fileMap = new Map(
+                indexedPage.companionFiles.map(file => [file.id.toLowerCase(), file])
+            );
+        } else {
+            // The original route loads the complete playlist. Keep that
+            // fallback, then apply explicit pagination locally if requested.
+            const videoResult = await readIndex(context, {
                 directory: videoDir,
                 start: 0,
                 count: -1,
                 includeSubdirFiles: true,
                 accessStatus: 'normal',
-                fileType: ['image', 'other'],
+                fileType: 'video',
             });
-            if (companionResult.success && companionResult.files) {
-                for (const file of companionResult.files) {
-                    const key = file.id.toLowerCase();
-                    if (neededLookups.has(key)) {
-                        fileMap.set(key, file);
+
+            if (!videoResult.success) {
+                return new Response(JSON.stringify({
+                    error: 'Failed to load index',
+                    message: 'Index loading failed, please try again later'
+                }), {
+                    status: 500,
+                    headers: { 'Content-Type': 'application/json', ...corsHeaders }
+                });
+            }
+
+            const allVideoFiles = videoResult.files || [];
+            totalCount = allVideoFiles.length;
+            totalPages = Math.ceil(totalCount / pageSize) || 1;
+            videoFiles = paginationRequested
+                ? allVideoFiles.slice((page - 1) * pageSize, page * pageSize)
+                : allVideoFiles;
+            fileMap = new Map();
+
+            // Companion lookup is retried only with the exact candidates for
+            // the current response page (or the full list in legacy mode).
+            try {
+                const neededLookups = buildVideoCompanionIds(videoFiles);
+                const companionResult = await readIndex(context, {
+                    directory: videoDir,
+                    start: 0,
+                    count: -1,
+                    includeSubdirFiles: true,
+                    accessStatus: 'normal',
+                    fileType: ['image', 'other'],
+                });
+                if (companionResult.success && companionResult.files) {
+                    for (const file of companionResult.files) {
+                        const key = file.id.toLowerCase();
+                        if (neededLookups.has(key)) {
+                            fileMap.set(key, file);
+                        }
                     }
                 }
+            } catch (e) {
+                console.warn('Failed to load companion files for subtitle/poster matching:', e.message);
             }
-        } catch (e) {
-            console.warn('Failed to load companion files for subtitle/poster matching:', e.message);
         }
 
         // 构建视频文件列表
@@ -187,11 +195,19 @@ export async function onRequest(context) {
             };
         });
 
-        return new Response(JSON.stringify({
+        const payload = {
             files,
-            totalCount: files.length,
+            totalCount,
             videoDir: videoConfig.videoDir || '/',
-        }), {
+        };
+        if (paginationRequested) {
+            payload.page = page;
+            payload.pageSize = pageSize;
+            payload.totalPages = totalPages;
+            payload.hasMore = page < totalPages;
+        }
+
+        return new Response(JSON.stringify(payload), {
             headers: { 'Content-Type': 'application/json', ...corsHeaders }
         });
 

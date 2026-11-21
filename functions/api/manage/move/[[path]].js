@@ -1,6 +1,7 @@
 import { S3Client, CopyObjectCommand, DeleteObjectCommand } from "@aws-sdk/client-s3";
 import { purgeCFCache, purgeRandomFileListCache, purgePublicFileListCache } from "../../../utils/purgeCache.js";
 import { moveFileInIndex, batchMoveFilesInIndex } from "../../../utils/indexManager.js";
+import { requireIndexMutation } from "../../../utils/indexMutation.js";
 import { getDatabase } from '../../../utils/databaseAdapter.js';
 import { sanitizeUploadFolder } from "../../../upload/uploadTools.js";
 import { WebDAVAPI } from "../../../utils/storage/webdavAPI.js";
@@ -9,9 +10,10 @@ import {
     resolveWebDAVCredentials,
 } from "../../../utils/metadata/channelCredentials.js";
 import { cleanPersistedMetadata } from "../../../utils/metadata/metadataSecurity.js";
+import { MAX_MANAGE_LIST_COUNT } from '../list.js';
 
 export async function onRequest(context) {
-    const { request, env, params, waitUntil } = context;
+    const { request, env, params } = context;
 
     const url = new URL(request.url);
 
@@ -37,18 +39,14 @@ export async function onRequest(context) {
                 const currentFolder = folderQueue.shift();
                 const curFolderName = currentFolder.path.split('/').pop();
 
-                // 获取指定目录下的所有文件
-                const listUrl = new URL(`${url.origin}/api/manage/list?count=-1&dir=${currentFolder.path}`);
-                const listRequest = new Request(listUrl, {
-                    headers: request.headers,
-                });
-                const listResponse = await fetch(listRequest);
-                if (!listResponse.ok) {
-                    throw new Error(`Failed to list folder contents: ${listResponse.status}`);
-                }
-                const listData = await listResponse.json();
-
-                const files = Array.isArray(listData.files) ? listData.files : [];
+                // Collect one complete direct-file page set before mutating the
+                // folder. Offset pagination over a list that is being moved can
+                // skip records because each successful move removes its source.
+                const { files, directories } = await listCompleteFolder(
+                    request,
+                    url,
+                    currentFolder.path
+                );
                 const folderDist = currentFolder.dist === '' ? curFolderName : `${currentFolder.dist}/${curFolderName}`;
 
                 // 处理当前文件夹下的所有文件
@@ -67,7 +65,6 @@ export async function onRequest(context) {
                 }
 
                 // 将子文件夹添加到队列
-                const directories = Array.isArray(listData.directories) ? listData.directories : [];
                 for (const dir of directories) {
                     folderQueue.push({
                         path: dir,
@@ -78,12 +75,15 @@ export async function onRequest(context) {
 
             // 批量从索引中删除文件，添加新文件
             if (processedFiles.length > 0) {
-                waitUntil(batchMoveFilesInIndex(context, processedFiles.map(file => {
-                    return {
-                        originalFileId: file.fileId,
-                        newFileId: file.newFileId,
-                    };
-                })));
+                await requireIndexMutation(
+                    batchMoveFilesInIndex(context, processedFiles.map(file => {
+                        return {
+                            originalFileId: file.fileId,
+                            newFileId: file.newFileId,
+                        };
+                    })),
+                    `moving folder ${params.path}`
+                );
             }
 
             // 返回处理结果
@@ -115,7 +115,10 @@ export async function onRequest(context) {
             throw new Error('Move file failed');
         } else {
             // 从索引中删除旧文件，并添加新文件
-            waitUntil(moveFileInIndex(context, fileId, newFileId));
+            await requireIndexMutation(
+                moveFileInIndex(context, fileId, newFileId),
+                `moving ${fileId}`
+            );
         }
 
         return new Response(JSON.stringify({
@@ -129,6 +132,42 @@ export async function onRequest(context) {
             error: e.message
         }), { status: 400 });
     }
+}
+
+export async function listCompleteFolder(request, url, dir) {
+    const files = [];
+    const directories = new Set();
+    let start = 0;
+
+    while (true) {
+        const listUrl = new URL('/api/manage/list', url.origin);
+        listUrl.searchParams.set('dir', dir);
+        listUrl.searchParams.set('start', String(start));
+        listUrl.searchParams.set('count', String(MAX_MANAGE_LIST_COUNT));
+        const listRequest = new Request(listUrl, { headers: request.headers });
+        const listResponse = await fetch(listRequest);
+        if (!listResponse.ok) {
+            throw new Error(`Failed to list folder contents: ${listResponse.status}`);
+        }
+        const listData = await listResponse.json();
+        if (!Array.isArray(listData?.files) || !Array.isArray(listData?.directories)) {
+            throw new Error('Invalid folder listing response');
+        }
+
+        files.push(...listData.files);
+        for (const directory of listData.directories) {
+            if (typeof directory === 'string' && directory) directories.add(directory);
+        }
+
+        const pageSize = listData.files.length;
+        const directFileCount = Number(listData.directFileCount);
+        if (pageSize === 0) break;
+        start += pageSize;
+        if (Number.isFinite(directFileCount) && start >= directFileCount) break;
+        if (pageSize < MAX_MANAGE_LIST_COUNT) break;
+    }
+
+    return { files, directories: [...directories] };
 }
 
 // 移动单个文件的核心函数

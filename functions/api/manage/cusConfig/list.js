@@ -1,4 +1,5 @@
 import { readIndex } from "../../../utils/indexManager.js";
+import { createServerErrorResponse } from "../../../utils/response.js";
 
 export async function onRequest(context) {
     // Contents of context object
@@ -21,7 +22,12 @@ export async function onRequest(context) {
 
     let allRecords = [];
 
-    allRecords = await readIndex(context, { count: -1, includeSubdirFiles: true });
+    allRecords = await readIndex(context, { count: -1, includeSubdirFiles: true, requireFullMetadata: true });
+    if (!allRecords.success) {
+        return createServerErrorResponse(env, new Error(allRecords.error || 'Complete file index is unavailable'), {
+            pathname: url.pathname,
+        });
+    }
 
     // 按照 IP 分组
     const dealedData = await dealByIP(allRecords.files);

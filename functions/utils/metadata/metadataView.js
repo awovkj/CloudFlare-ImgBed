@@ -22,9 +22,17 @@ export async function buildFileMetadataForManagement(db, env, metadata = {}, vie
 }
 
 export async function serializeFileRecordForManagement(db, env, file, viewContext = null) {
+  const id = file.id || file.name;
+  let metadata = file.metadata;
+  if (file.indexMetadataOnly) {
+    // Storage object identity, upload details and provider-specific fields are
+    // deliberately absent from the SQL index. Hydrate only this result page.
+    const record = await db.getWithMetadata(id);
+    if (record?.metadata) metadata = record.metadata;
+  }
   return {
-    name: file.id || file.name,
-    metadata: await buildFileMetadataForManagement(db, env, file.metadata, viewContext),
+    name: id,
+    metadata: await buildFileMetadataForManagement(db, env, metadata, viewContext),
   };
 }
 

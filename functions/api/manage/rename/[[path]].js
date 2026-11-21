@@ -1,6 +1,7 @@
 import { S3Client, CopyObjectCommand, DeleteObjectCommand } from "@aws-sdk/client-s3";
 import { purgeCFCache, purgeRandomFileListCache, purgePublicFileListCache } from "../../../utils/purgeCache.js";
 import { moveFileInIndex } from "../../../utils/indexManager.js";
+import { requireIndexMutation } from "../../../utils/indexMutation.js";
 import { getDatabase } from '../../../utils/databaseAdapter.js';
 import { sanitizeUploadFolder } from "../../../upload/uploadTools.js";
 import { WebDAVAPI } from "../../../utils/storage/webdavAPI.js";
@@ -20,7 +21,7 @@ const corsHeaders = {
 };
 
 export async function onRequest(context) {
-    const { request, env, params, waitUntil } = context;
+    const { request, env, params } = context;
 
     // OPTIONS 预检请求
     if (request.method === 'OPTIONS') {
@@ -180,7 +181,10 @@ export async function onRequest(context) {
         await purgePublicFileListCache(url.origin, normalizedFolder, normalizedDist);
 
         // 更新索引
-        waitUntil(moveFileInIndex(context, fileId, newFileId));
+        await requireIndexMutation(
+            moveFileInIndex(context, fileId, newFileId),
+            `renaming ${fileId}`
+        );
 
         return new Response(JSON.stringify({
             success: true,

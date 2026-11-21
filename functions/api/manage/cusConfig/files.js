@@ -1,6 +1,7 @@
 import { readIndex } from "../../../utils/indexManager.js";
 import { getDatabase } from "../../../utils/databaseAdapter.js";
 import { buildFileMetadataForManagement, createMetadataViewContext } from "../../../utils/metadata/metadataView.js";
+import { createServerErrorResponse } from "../../../utils/response.js";
 
 export async function onRequest(context) {
     const { request } = context;
@@ -21,7 +22,12 @@ export async function onRequest(context) {
 
     const db = getDatabase(context.env);
     const metadataViewContext = await createMetadataViewContext(db, context.env);
-    const allRecords = await readIndex(context, { count: -1, includeSubdirFiles: true });
+    const allRecords = await readIndex(context, { count: -1, includeSubdirFiles: true, requireFullMetadata: true });
+    if (!allRecords.success) {
+        return createServerErrorResponse(context.env, new Error(allRecords.error || 'Complete file index is unavailable'), {
+            pathname: url.pathname,
+        });
+    }
     const matchingFiles = allRecords.files
         .filter(item => item.metadata?.UploadIP === ip)
         .map(item => ({

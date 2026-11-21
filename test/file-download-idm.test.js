@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import * as fileTools from '../functions/file/fileTools.js';
+import { readFileWithCache, storeFileInCache } from '../functions/utils/fileCache.js';
 
 const fileRouteSource = fs.readFileSync('functions/file/[[path]].js', 'utf8');
 
@@ -58,6 +59,8 @@ function compileFileRoute(overrides = {}) {
     resolveTelegramCredentials: async () => ({ botToken: 'token', proxyUrl: '' }),
     resolveWebDAVCredentials: async () => ({}),
     buildCdnFileUrl: () => '',
+    readFileWithCache,
+    storeFileInCache,
     ...overrides,
   };
 

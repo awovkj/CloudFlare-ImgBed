@@ -75,8 +75,10 @@ D1Database.prototype.listFiles = function(options) {
     var params = ['kv-expiry-v1', this.now()];
     
     if (prefix) {
-        query += ' AND id LIKE ?';
-        params.push(prefix + '%');
+        // D1 limits LIKE/GLOB patterns to 50 bytes. Parameter-length prefix
+        // comparison keeps long KV-style prefixes valid.
+        query += ' AND substr(id, 1, ?) = ?';
+        params.push(prefix.length, prefix);
     }
     
     if (cursor) {
@@ -141,8 +143,8 @@ D1Database.prototype.listSettings = function(options) {
     var params = [];
     
     if (prefix) {
-        query += ' WHERE key LIKE ?';
-        params.push(prefix + '%');
+        query += ' WHERE substr(key, 1, ?) = ?';
+        params.push(prefix.length, prefix);
     }
     
     query += ' ORDER BY key LIMIT ?';
@@ -301,6 +303,115 @@ D1Database.prototype.getWithMetadata = function(key) {
     } else {
         return this.getFileWithMetadata(key);
     }
+};
+
+/** Read file metadata in one API batch while retaining KV-style expiry. */
+D1Database.prototype.getManyWithMetadata = async function(keys) {
+    var records = new Map(keys.map(function(key) { return [key, null]; }));
+    var statements = [];
+    for (var offset = 0; offset < keys.length; offset += 100) {
+        var batch = keys.slice(offset, offset + 100);
+        var statement = this._prepare(
+            'SELECT id, value, metadata FROM files WHERE id IN (' + batch.map(function() { return '?'; }).join(',') + ')'
+        );
+        statements.push(statement.bind.apply(statement, batch));
+    }
+    if (statements.length === 0) return records;
+    var responses = typeof this.db.batch === 'function'
+        ? await this.db.batch(statements)
+        : await Promise.all(statements.map(function(statement) { return statement.all(); }));
+    for (var response of responses) {
+        for (var row of response.results || []) {
+            var metadata = JSON.parse(row.metadata || '{}');
+            var envelope = metadata.__imgbedInternal;
+            if (envelope && envelope.marker === 'kv-expiry-v1') {
+                if (this.now() >= envelope.expiresAt) continue;
+                delete metadata.__imgbedInternal;
+            }
+            records.set(row.id, { value: row.value, metadata: metadata });
+        }
+    }
+    return records;
+};
+
+/** Delete KV-style records in bounded native batches. */
+D1Database.prototype.deleteMany = async function(keys) {
+    var groups = [
+        { table: 'files', column: 'id', entries: [] },
+        { table: 'settings', column: 'key', entries: [] },
+        { table: 'index_operations', column: 'id', entries: [] },
+    ];
+    for (var key of keys) {
+        if (key.startsWith('manage@sysConfig@')) {
+            groups[1].entries.push({ key: key, id: key });
+        }
+        else if (key.startsWith('manage@index@operation_')) {
+            groups[2].entries.push({
+                key: key,
+                id: key.slice('manage@index@operation_'.length)
+            });
+        } else groups[0].entries.push({ key: key, id: key });
+    }
+    var batches = [];
+    for (var group of groups) {
+        for (var offset = 0; offset < group.entries.length; offset += 100) {
+            var entries = group.entries.slice(offset, offset + 100);
+            var ids = entries.map(function(entry) { return entry.id; });
+            batches.push({
+                statement: this._prepare('DELETE FROM ' + group.table + ' WHERE ' + group.column +
+                    ' IN (' + ids.map(function() { return '?'; }).join(',') + ')').bind(...ids),
+                entries: entries
+            });
+        }
+    }
+    var results = new Map(keys.map(function(key) {
+        return [key, { success: false }];
+    }));
+    for (var batchOffset = 0; batchOffset < batches.length; batchOffset += 100) {
+        var batch = batches.slice(batchOffset, batchOffset + 100);
+        try {
+            if (typeof this.db.batch === 'function') {
+                // A native D1 batch is transactional. A failed batch commits
+                // none of its DELETE statements, while earlier project-level
+                // batches remain committed.
+                await this.db.batch(batch.map(function(item) { return item.statement; }));
+                for (var item of batch) {
+                    for (var entry of item.entries) {
+                        results.set(entry.key, { success: true });
+                    }
+                }
+            } else {
+                for (var item of batch) {
+                    try {
+                        await item.statement.run();
+                        for (var entry of item.entries) {
+                            results.set(entry.key, { success: true });
+                        }
+                    } catch (error) {
+                        for (var entry of item.entries) {
+                            results.set(entry.key, { success: false, error: error });
+                        }
+                    }
+                }
+            }
+        } catch (error) {
+            // The current native batch rolled back atomically. Later project
+            // batches were never attempted, so report the same first failure
+            // instead of leaving those keys with an empty false result.
+            for (var pending of batches.slice(batchOffset)) {
+                for (var entry of pending.entries) {
+                    if (!results.get(entry.key)?.success) {
+                        results.set(entry.key, { success: false, error: error });
+                    }
+                }
+            }
+            var detailedError = new Error(String(error?.message || error || 'D1 batch delete failed'));
+            detailedError.cause = error;
+            detailedError.deleteManyResults = results;
+            throw detailedError;
+        }
+    }
+    return results;
 };
 
 /**

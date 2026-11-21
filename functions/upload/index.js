@@ -20,11 +20,62 @@ import { createUploadPolicyResponse, validateUploadFile } from './uploadPolicy.j
 import { createServerErrorResponse } from '../utils/response.js';
 import { validateHttpUrl } from '../utils/urlSafety.js';
 
+export const TELEGRAM_METADATA_PERSIST_ATTEMPTS = 3;
+
 // 持久化文件记录前统一清洗元数据：剥离 S3 密钥、Telegram/Discord/HF Token、WebDAV 凭据
 // 等敏感字段（服务端读取时会从系统配置按渠道名重新解析，无需存储）。
 async function persistMetadata(db, fullId, metadata) {
     cleanPersistedMetadataInPlace(metadata);
     await db.put(fullId, "", { metadata });
+}
+
+/**
+ * Telegram accepts a file before the Worker can record its file_id. Retry the
+ * metadata write a bounded number of times; if it still fails, remove that
+ * newly-created message so an unreachable file_id is not left in the channel.
+ */
+export async function persistTelegramMetadata({
+    db,
+    fullId,
+    metadata,
+    telegramAPI,
+    chatId,
+    messageId,
+}) {
+    let lastWriteError = null;
+
+    for (let attempt = 1; attempt <= TELEGRAM_METADATA_PERSIST_ATTEMPTS; attempt += 1) {
+        try {
+            await persistMetadata(db, fullId, metadata);
+            return { attempts: attempt };
+        } catch (error) {
+            lastWriteError = error;
+        }
+    }
+
+    let cleanupError = null;
+    try {
+        if (messageId === null || messageId === undefined || messageId === '') {
+            throw new Error('Telegram response did not include a message id');
+        }
+        await telegramAPI.deleteMessage(chatId, messageId);
+    } catch (error) {
+        cleanupError = error;
+    }
+
+    const persistenceError = new Error(
+        cleanupError
+            ? 'Telegram metadata persistence failed and the remote message could not be removed'
+            : 'Telegram metadata persistence failed; the remote message was removed',
+    );
+    persistenceError.name = 'TelegramMetadataPersistenceError';
+    persistenceError.code = 'TELEGRAM_METADATA_PERSISTENCE_FAILED';
+    persistenceError.status = 500;
+    persistenceError.attempts = TELEGRAM_METADATA_PERSIST_ATTEMPTS;
+    persistenceError.remoteCleanupSucceeded = cleanupError === null;
+    persistenceError.cause = lastWriteError;
+    if (cleanupError) persistenceError.cleanupCause = cleanupError;
+    throw persistenceError;
 }
 
 
@@ -463,9 +514,15 @@ async function uploadFileToTelegram(context, fullId, metadata, fileExt, fileName
 
     // 上传文件到 Telegram
     let res = createResponse('upload error, check your environment params about telegram channel!', { status: 400 });
+    let telegramMessageId = null;
+    let metadataPersisted = false;
     try {
         const response = await telegramAPI.sendFile(formdata.get('file'), tgChatId, sendFunction.url, sendFunction.type);
+        telegramMessageId = response?.result?.message_id;
         const fileInfo = telegramAPI.getFileInfo(response);
+        if (!fileInfo?.file_id) {
+            throw new Error('Telegram response did not contain file metadata');
+        }
         const id = fileInfo.file_id;
         // 更新FileSize
         metadata.FileSize = (fileInfo.file_size / 1024 / 1024).toFixed(2);
@@ -479,40 +536,81 @@ async function uploadFileToTelegram(context, fullId, metadata, fileExt, fileName
         if (tgProxyUrl) {
             metadata.TgProxyUrl = tgProxyUrl;
         }
-        await persistMetadata(db, fullId, metadata);
+        await persistTelegramMetadata({
+            db,
+            fullId,
+            metadata,
+            telegramAPI,
+            chatId: tgChatId,
+            messageId: telegramMessageId,
+        });
+        metadataPersisted = true;
 
         // 立即返回响应给客户端，不再等待 getFilePath + moderateContent
         res = createUploadJsonResponse(await buildUploadResults(context, returnLink));
 
-        // 图像审查异步执行：getFilePath 仅用于给审查模块提供 URL，
-        // 不阻塞上传响应。审查完成后更新 metadata.Label 并重新持久化。
-        waitUntil((async () => {
-            try {
-                const moderateEnabled = context.securityConfig?.upload?.moderate?.enabled;
-                if (!moderateEnabled) {
-                    // 审查未启用，无需调用 getFilePath
-                    return;
-                }
-                const filePath = await telegramAPI.getFilePath(id);
-                if (!filePath) return;
-                const moderateDomain = tgProxyUrl ? `https://${tgProxyUrl}` : 'https://api.telegram.org';
-                const moderateUrl = `${moderateDomain}/file/bot${tgBotToken}/${filePath}`;
-                metadata.Label = await moderateContent(env, moderateUrl, context.securityConfig);
-                // 审查结果写入后重新持久化（更新 Label 字段）
-                await persistMetadata(db, fullId, metadata);
-            } catch (moderateError) {
-                console.error('Async moderate failed:', moderateError.message);
-            }
-        })());
-
-        // 异步结束上传（CDN 缓存清理 + 索引更新）
-        waitUntil(endUpload(context, fullId, metadata));
+        const moderateEnabled = context.securityConfig?.upload?.moderate?.enabled;
+        if (!moderateEnabled) {
+            waitUntil(endUpload(context, fullId, metadata));
+        } else {
+            // The review result rewrites the metadata record. Publish the index
+            // only after that write, otherwise D1 can permanently retain the
+            // initial Label even though KV contains the reviewed value.
+            waitUntil(finalizeTelegramUpload(context, fullId, metadata, {
+                telegramAPI,
+                telegramFileId: id,
+                botToken: tgBotToken,
+                proxyUrl: tgProxyUrl,
+            }));
+        }
 
     } catch (error) {
         console.log('Telegram upload error:', error.message);
-        res = createResponse('upload error, check your environment params about telegram channel!', { status: 400 });
+        if (telegramMessageId && !metadataPersisted
+            && error?.code !== 'TELEGRAM_METADATA_PERSISTENCE_FAILED') {
+            try {
+                await telegramAPI.deleteMessage(tgChatId, telegramMessageId);
+            } catch (cleanupError) {
+                console.error('Failed to remove Telegram message after upload finalization failed:', cleanupError.message);
+            }
+        }
+        res = error?.code === 'TELEGRAM_METADATA_PERSISTENCE_FAILED'
+            ? createResponse('upload error, failed to persist Telegram file metadata', { status: 500 })
+            : createResponse('upload error, check your environment params about telegram channel!', { status: 400 });
     } finally {
         return res;
+    }
+}
+
+/** Publish only the metadata version whose write actually succeeded. */
+export async function finalizeTelegramUpload(context, fullId, metadata, {
+    telegramAPI,
+    telegramFileId,
+    botToken,
+    proxyUrl = '',
+}) {
+    const db = getDatabase(context.env);
+    let persistedIndexMetadata = metadata;
+    try {
+        const filePath = await telegramAPI.getFilePath(telegramFileId);
+        if (filePath) {
+            const moderateDomain = proxyUrl ? `https://${proxyUrl}` : 'https://api.telegram.org';
+            const moderateUrl = `${moderateDomain}/file/bot${botToken}/${filePath}`;
+            const reviewedMetadata = {
+                ...metadata,
+                Label: await moderateContent(context.env, moderateUrl, context.securityConfig),
+            };
+            await persistMetadata(db, fullId, reviewedMetadata);
+            persistedIndexMetadata = reviewedMetadata;
+        }
+    } catch (moderateError) {
+        console.error('Async moderate failed:', moderateError.message);
+    }
+
+    try {
+        await endUpload(context, fullId, persistedIndexMetadata);
+    } catch (indexError) {
+        console.error('Failed to finalize Telegram upload index:', indexError?.message || indexError);
     }
 }
 

@@ -1,6 +1,39 @@
 /**
  * Telegram API 封装类
  */
+
+// getFile returns a temporary file path, but repeated reads within an hour can
+// reuse it. The cache is deliberately process-local: credentials and file ids
+// remain isolated, failed lookups are never cached, and concurrent requests for
+// the same file share one upstream call.
+const FILE_PATH_CACHE_TTL_MS = 60 * 60 * 1000;
+const FILE_PATH_CACHE_MAX_ENTRIES = 512;
+const filePathCache = new Map();
+const filePathInFlight = new Map();
+
+function filePathCacheKey(botToken, proxyUrl, fileId) {
+    return JSON.stringify([String(botToken || ''), String(proxyUrl || ''), String(fileId || '')]);
+}
+
+function pruneFilePathCache(now = Date.now()) {
+    for (const [key, entry] of filePathCache) {
+        if (entry.expiresAt <= now) {
+            filePathCache.delete(key);
+        }
+    }
+
+    while (filePathCache.size >= FILE_PATH_CACHE_MAX_ENTRIES) {
+        const oldestKey = filePathCache.keys().next().value;
+        if (oldestKey === undefined) break;
+        filePathCache.delete(oldestKey);
+    }
+}
+
+export function clearTelegramFilePathCache() {
+    filePathCache.clear();
+    filePathInFlight.clear();
+}
+
 export class TelegramAPI {
     constructor(botToken, proxyUrl = '') {
         this.botToken = botToken;
@@ -98,6 +131,26 @@ export class TelegramAPI {
         return response.json();
     }
 
+    async deleteMessage(chatId, messageId) {
+        const response = await fetch(`${this.baseURL}/deleteMessage`, {
+            method: 'POST',
+            headers: {
+                ...this.defaultHeaders,
+                'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({
+                chat_id: chatId,
+                message_id: messageId
+            })
+        });
+
+        if (!response.ok) {
+            throw await this.parseTelegramErrorResponse(response);
+        }
+
+        return response.json();
+    }
+
     /**
      * 获取文件信息
      * @param {Object} responseData - Telegram API响应数据
@@ -148,23 +201,51 @@ export class TelegramAPI {
      * @returns {Promise<string|null>} 文件路径或null
      */
     async getFilePath(fileId) {
-        try {
-            const url = `${this.baseURL}/getFile?file_id=${fileId}`;
-            const response = await fetch(url, {
-                method: 'GET',
-                headers: this.defaultHeaders,
-            });
+        if (!fileId) return null;
 
-            const responseData = await response.json();
-            if (responseData.ok) {
-                return responseData.result.file_path;
-            } else {
-                return null;
-            }
-        } catch (error) {
-            console.error('Error getting file path:', error.message);
-            return null;
+        const now = Date.now();
+        const key = filePathCacheKey(this.botToken, this.proxyUrl, fileId);
+        const cached = filePathCache.get(key);
+        if (cached?.expiresAt > now) {
+            return cached.filePath;
         }
+
+        if (filePathCache.has(key)) filePathCache.delete(key);
+
+        const pending = filePathInFlight.get(key);
+        if (pending) return pending;
+
+        const lookup = (async () => {
+            try {
+                const url = `${this.baseURL}/getFile?file_id=${encodeURIComponent(fileId)}`;
+                const response = await fetch(url, {
+                    method: 'GET',
+                    headers: this.defaultHeaders,
+                });
+
+                const responseData = await response.json();
+                const filePath = responseData?.ok && typeof responseData.result?.file_path === 'string'
+                    ? responseData.result.file_path
+                    : null;
+                if (!filePath) return null;
+
+                const storedAt = Date.now();
+                pruneFilePathCache(storedAt);
+                filePathCache.set(key, {
+                    filePath,
+                    expiresAt: storedAt + FILE_PATH_CACHE_TTL_MS,
+                });
+                return filePath;
+            } catch (error) {
+                console.error('Error getting file path:', error.message);
+                return null;
+            } finally {
+                filePathInFlight.delete(key);
+            }
+        })();
+
+        filePathInFlight.set(key, lookup);
+        return lookup;
     }
 
     /**

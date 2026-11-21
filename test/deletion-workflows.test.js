@@ -39,6 +39,7 @@ function fixture(files = [], vars = {}) {
     const writes = [];
     const deletes = [];
     const remoteDeletes = [];
+    const events = [];
     const pending = [];
     const failedRemoteIds = new Set();
     const env = {
@@ -48,10 +49,12 @@ function fixture(files = [], vars = {}) {
             async getWithMetadata(key) { return records.get(key) ?? { value: null, metadata: null }; },
             async put(key, value, options = {}) {
                 writes.push({ key, value, options });
+                if (key.startsWith(operationPrefix)) events.push('index');
                 records.set(key, { value, metadata: options.metadata ?? null });
             },
             async delete(key) {
                 deletes.push(key);
+                events.push('metadata');
                 records.delete(key);
             },
             async list({ prefix = '', limit = 1000 } = {}) {
@@ -63,6 +66,7 @@ function fixture(files = [], vars = {}) {
         img_r2: {
             async delete(key) {
                 remoteDeletes.push(key);
+                events.push('remote');
                 if (failedRemoteIds.has(key)) throw new Error(providerDetail);
             },
         },
@@ -83,9 +87,26 @@ function fixture(files = [], vars = {}) {
         };
     }
     function operations() {
+        const pendingWrite = [...writes].reverse()
+            .find(write => write.key === 'manage@index@pending');
+        if (pendingWrite) {
+            const pendingValue = JSON.parse(pendingWrite.value);
+            return Array.isArray(pendingValue) ? pendingValue : pendingValue.operations || [];
+        }
         return writes.filter(write => write.key.startsWith(operationPrefix)).map(write => JSON.parse(write.value));
     }
-    return { env, records, writes, deletes, remoteDeletes, pending, failedRemoteIds, context, operations };
+    return {
+        env,
+        records,
+        writes,
+        deletes,
+        remoteDeletes,
+        events,
+        pending,
+        failedRemoteIds,
+        context,
+        operations,
+    };
 }
 
 describe('deletion route and index failure contracts', () => {
@@ -148,7 +169,43 @@ describe('deletion route and index failure contracts', () => {
         assert.deepEqual(result.deleted, files);
         assert.deepEqual(result.failed, []);
         assert.deepEqual(listed, ['reports', 'reports/nested']);
-        assert.deepEqual(f.operations().map(operation => operation.data), [{ fileIds: files }]);
+        assert.deepEqual(f.operations().map(operation => operation.data), [
+            { fileIds: [files[0]] },
+            { fileIds: [files[1]] },
+        ]);
+    });
+
+    it('collects every bounded list page before deleting a large folder', async () => {
+        const files = Array.from(
+            { length: 401 },
+            (_, index) => `reports/file-${index}.pdf`,
+        );
+        const f = fixture(files.map(id => ({ id })));
+        const starts = [];
+        globalThis.fetch = async input => {
+            const url = requestUrl(input);
+            assert.equal(url.searchParams.get('dir'), 'reports');
+            assert.equal(url.searchParams.get('count'), '200');
+            const start = Number(url.searchParams.get('start'));
+            starts.push(start);
+            const page = files.slice(start, start + 200);
+            return jsonResponse({
+                files: page.map(name => ({ name })),
+                directories: [],
+                directFileCount: files.length,
+            });
+        };
+
+        const response = await manageDelete(f.context('reports', { folder: true }));
+        const result = await response.json();
+        await Promise.all(f.pending);
+        assert.equal(response.status, 200);
+        assert.equal(result.success, true);
+        assert.deepEqual(result.deleted, files);
+        assert.deepEqual(result.failed, []);
+        assert.deepEqual(starts, [0, 200, 400]);
+        assert.deepEqual(f.remoteDeletes, files);
+        assert.equal(files.every(fileId => !f.records.has(fileId)), true);
     });
 
     it('does not remove index entries when every folder deletion fails', async () => {
@@ -206,9 +263,10 @@ describe('deletion route and index failure contracts', () => {
         assert.equal(result.success, true);
         assert.equal(listed.length, 1);
         assert.equal(listed[0].searchParams.get('dir'), folder);
-        assert.equal(listed[0].searchParams.get('count'), '-1');
+        assert.equal(listed[0].searchParams.get('count'), '200');
+        assert.equal(listed[0].searchParams.get('start'), '0');
         assert.equal(listed[0].hash, '');
-        assert.equal([...listed[0].searchParams].length, 2);
+        assert.equal([...listed[0].searchParams].length, 3);
     });
 
     const invalidFolderListings = [
@@ -308,9 +366,29 @@ describe('deletion route and index failure contracts', () => {
         assert.equal(result.success, true);
         assert.equal(result.fileId, fileId);
         assert.deepEqual(f.remoteDeletes, [fileId]);
+        assert.deepEqual(f.events, ['remote', 'index', 'metadata']);
         assert.deepEqual(f.operations().map(operation => ({ type: operation.type, data: operation.data })), [
             { type: 'remove', data: { fileId } },
         ]);
+    });
+
+    it('keeps metadata when the index journal cannot be persisted', async () => {
+        const fileId = 'reports/retained-by-index.jpg';
+        const f = fixture([{ id: fileId }]);
+        const originalPut = f.env.img_url.put;
+        f.env.img_url.put = async (key, value, options) => {
+            if (key.startsWith(operationPrefix)) throw new Error(providerDetail);
+            return originalPut(key, value, options);
+        };
+
+        const response = await manageDelete(f.context(fileId));
+        const text = await response.text();
+        assert.equal(response.status, 400);
+        assert.equal(text.includes(providerDetail), false);
+        assert.deepEqual(f.remoteDeletes, [fileId]);
+        assert.equal(f.records.has(fileId), true);
+        assert.deepEqual(f.deletes, []);
+        assert.deepEqual(f.events, ['remote']);
     });
 
     it('lets idempotent missing-file deletion remove a stale index entry', async () => {
@@ -575,6 +653,61 @@ describe('WebDAV deletion acknowledgements', () => {
         assert.equal(calls[1].options.method, 'POST');
         assert.deepEqual(JSON.parse(calls[1].options.body), { newFileId: 'destination.pdf' });
         assert.ok(calls.every(call => call.options.headers.Authorization === 'Bearer fixture-internal-token'));
+    });
+
+    it('collects every recursive page before moving a directory with more than 200 files', async () => {
+        const files = Array.from({ length: 401 }, (_, index) => ({
+            id: `source/file-${String(index).padStart(3, '0')}.jpg`,
+        }));
+        const f = fixture(files);
+        const listStarts = [];
+        const renames = [];
+
+        globalThis.fetch = async (input, options = {}) => {
+            const url = requestUrl(input);
+            if (url.pathname === '/api/manage/list') {
+                const start = Number(url.searchParams.get('start'));
+                const count = Number(url.searchParams.get('count'));
+                listStarts.push(start);
+                const page = files.slice(start, start + count)
+                    .map(file => ({ name: file.id, metadata: {} }));
+                return jsonResponse({
+                    files: page,
+                    directories: [],
+                    totalCount: files.length,
+                    returnedCount: Math.max(0, Math.min(count, files.length - start)),
+                });
+            }
+            if (url.pathname.startsWith('/api/manage/rename/')) {
+                renames.push({
+                    source: decodeURIComponent(url.pathname.slice('/api/manage/rename/'.length)),
+                    destination: JSON.parse(options.body).newFileId,
+                });
+                return jsonResponse({ success: true });
+            }
+            throw new Error(`Unexpected fetch: ${url}`);
+        };
+
+        const response = await serveDav(f.context('source/', {
+            dav: true,
+            method: 'MOVE',
+            headers: {
+                Authorization: davAuthorization,
+                Destination: `${origin}/dav/destination/`,
+            },
+        }));
+
+        assert.equal(response.status, 201);
+        assert.deepEqual(listStarts, [0, 200, 400]);
+        assert.equal(renames.length, files.length);
+        assert.deepEqual(renames[0], {
+            source: 'source/file-000.jpg',
+            destination: 'destination/file-000.jpg',
+        });
+        assert.deepEqual(renames.at(-1), {
+            source: 'source/file-400.jpg',
+            destination: 'destination/file-400.jpg',
+        });
     });
 
     it('keeps Overwrite: F side-effect free for an existing destination', async () => {

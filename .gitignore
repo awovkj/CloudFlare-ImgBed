@@ -1,6 +1,9 @@
 .wrangler/
 docs/*
 !docs/audit-upgrade-2026-10.md
+!docs/OPTIMIZATION-FREE-TIER-2026-11.md
+!docs/FREE-TIER-IMPLEMENTATION-2026-11.md
+!docs/HYBRID-INDEX-2026-11.md
 .wrangler-worker-build/
 .wrangler-assets/
 .wrangler-config/

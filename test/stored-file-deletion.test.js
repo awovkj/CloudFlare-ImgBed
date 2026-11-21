@@ -147,8 +147,13 @@ describe('shared stored-file deletion contract', () => {
         assert.deepEqual(f.deletes, [FILE_ID]);
         assert.equal(f.records.has(FILE_ID), false);
         assert.equal(networkCalls.length, 1);
-        assert.deepEqual(JSON.parse(networkCalls[0].options.body), { files: [`${ORIGIN}/file/${FILE_ID}`] });
-        assert.equal(cacheCalls.length, 3);
+        assert.deepEqual(JSON.parse(networkCalls[0].options.body), {
+            files: [
+                `${ORIGIN}/file/${FILE_ID}`,
+                `${ORIGIN}/file/${FILE_ID}?__cfbed_metadata=1`,
+            ],
+        });
+        assert.equal(cacheCalls.length, 6);
     });
 
     for (const shape of ['kv', 'null']) {
@@ -578,7 +583,9 @@ describe('shared stored-file deletion contract', () => {
         assert.equal(response.status, 200);
         assert.equal((await response.json()).success, true);
         await Promise.all(pending);
-        const operations = f.writes.filter(write => write.key.startsWith('manage@index@operation_')).map(write => JSON.parse(write.value));
+        const operations = f.writes
+            .filter(write => write.key.startsWith('manage@index@operation_'))
+            .map(write => JSON.parse(write.value));
         assert.deepEqual(operations.map(operation => operation.type), ['remove']);
         assert.equal(operations[0].data.fileId, FILE_ID);
         assert.equal(f.records.has(FILE_ID), false);

@@ -18,6 +18,7 @@ import { runMiddlewareChain, runGeneratedRoute } from './pagesAdapter.js';
 import { createServerErrorResponse } from '../functions/utils/response.js';
 import { applyCorsToResponse, getCorsRequestRejection } from '../functions/utils/cors.js';
 import { createRequestBodyTooLargeResponse, isRequestBodyTooLargeError } from '../functions/utils/requestLimits.js';
+import { runScheduledMaintenance } from '../functions/utils/scheduledMaintenance.js';
 import { enforceRequestBodyLimit } from './requestBodyPolicy.js';
 
 export default {
@@ -71,5 +72,9 @@ export default {
         }
 
         return new Response('Not Found', { status: 404 });
+    },
+
+    scheduled(event, env, ctx) {
+        return runScheduledMaintenance(event, env, ctx);
     },
 };

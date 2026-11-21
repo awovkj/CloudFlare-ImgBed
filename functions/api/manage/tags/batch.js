@@ -1,5 +1,6 @@
 import { purgeCFCache } from "../../../utils/purgeCache.js";
 import { batchAddFilesToIndex } from "../../../utils/indexManager.js";
+import { requireIndexMutation } from "../../../utils/indexMutation.js";
 import { getDatabase } from "../../../utils/databaseAdapter.js";
 import { mergeTags, validateTag } from "../../../utils/tagHelpers.js";
 import { cleanPersistedMetadata } from "../../../utils/metadata/metadataSecurity.js";
@@ -146,9 +147,13 @@ export async function onRequest(context) {
             }
         }
 
-        // Batch update file index asynchronously
+        // Persist either the D1 update or its immutable recovery journal before
+        // reporting the metadata writes as complete.
         if (updatedFiles.length > 0) {
-            waitUntil(batchAddFilesToIndex(context, updatedFiles, { skipExisting: false }));
+            await requireIndexMutation(
+                batchAddFilesToIndex(context, updatedFiles, { skipExisting: false }),
+                `batch updating tags for ${updatedFiles.length} files`
+            );
         }
 
         // Set success to false if there were any errors

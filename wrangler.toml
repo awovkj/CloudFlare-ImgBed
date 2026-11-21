@@ -8,7 +8,7 @@ main               = "src/worker.js"
 compatibility_date = "2025-01-01"
 workers_dev        = true
 
-# Dashboard 手动配置的绑定不会被下次部署覆盖
+# 保留 Dashboard 手动配置的明文变量；资源绑定仍由下方配置指定
 keep_vars = true
 
 # =============================================================================
@@ -56,12 +56,12 @@ run_worker_first = [
 # 方案 A（推荐，Wrangler ≥ 4.45.0）：省略 id，首次 wrangler deploy 时
 #   Cloudflare 自动创建 KV Namespace 并写回 id。
 #   文档：https://developers.cloudflare.com/workers/wrangler/configuration/#automatic-provisioning
+#   更新已有项目时，应填写原 img_url 的 namespace ID，继续读取旧数据。
 #
 # 方案 B（Wrangler < 4.45.0 或仪表板绑定）：
 #   在 Cloudflare Dashboard → Workers & Pages → 你的 Worker
-#   → Settings → Bindings → Add → KV Namespace
-#   变量名填 img_url，选择已有的 KV Namespace，保存即可。
-#   搭配顶部 keep_vars = true 防止下次部署时被覆盖。
+#   → Settings → Bindings 查看已有 img_url 对应的 KV Namespace，
+#   将其 ID 填入下面的 id 配置；keep_vars 只保留变量，不负责资源绑定。
 # =============================================================================
 [[kv_namespaces]]
 binding = "img_url"
@@ -74,6 +74,7 @@ binding = "img_url"
 #
 # 方案 A：省略 bucket_name，首次部署时自动创建
 # 方案 B：仪表板 → Settings → Bindings → Add → R2 Bucket，变量名 img_r2
+# 更新已有项目时填写原 bucket_name，与原 img_url 一起继续保留旧数据。
 # =============================================================================
 [[r2_buckets]]
 binding = "img_r2"
@@ -82,7 +83,7 @@ binding = "img_r2"
 # bucket_name = "your-r2-bucket-name"
 
 # =============================================================================
-# Durable Objects（用于上传任务卸载，绕过 Worker CPU 时间限制）
+# Durable Objects（用于上传任务卸载）
 #
 # CPU counts active execution, not I/O waits. DO does not remove CPU, memory or subrequest limits.
 # 设置环境变量 DISABLE_UPLOAD_DO=true 可紧急回退到 Worker 直接处理。
@@ -97,15 +98,26 @@ tag = "v1_upload_do"
 new_sqlite_classes = ["UploadDurableObject"]
 
 # =============================================================================
-# D1 数据库绑定（可选，与 KV 二选一）
+# 专用 D1 索引库（img_index，与主元数据库独立）
 #
-# 启用方式：取消注释，省略 database_id 即可自动创建；
-# 或在仪表板 → Settings → Bindings → Add → D1 Database，变量名 img_d1
+# 省略 database_id 可由 Wrangler 自动创建；已有库请填入实际 ID。
+# 主元数据默认继续使用 img_url KV；可选的 img_d1 是独立的元数据模式。
 # =============================================================================
-# [[d1_databases]]
-# binding       = "img_d1"
-# database_name = "imgbed-db"
-# database_id   省略 → 自动 Provisioning
+[[d1_databases]]
+binding       = "img_index"
+database_name = "cfbed-index"
+# database_id 省略 → 自动 Provisioning
+
+# Initialize database/index.sql, deploy the hybrid-aware Worker, then apply
+# database/index-hybrid.sql for old KV + new D1 without importing old files.
+# A full D1-only setup still uses scripts/migrate-index-to-d1.mjs instead.
+# Until activated/ready, list readers use KV; chat clearing requires readiness.
+#
+# Cron expressions use UTC:
+#   */10 * * * * -> journal maintenance; hourly full-mode rebuild/reconcile;
+#   :10 cold archive. Hybrid mode keeps legacy KV data and skips full imports.
+[triggers]
+crons = ["*/10 * * * *"]
 
 # =============================================================================
 # 可选：自定义域名（取消注释并填入你的域名）
@@ -126,7 +138,6 @@ new_sqlite_classes = ["UploadDurableObject"]
 # =============================================================================
 [env.dev]
 name      = "cloudflare-imgbed-dev"
-keep_vars = true
 
 [[env.dev.kv_namespaces]]
 binding = "img_url"
@@ -139,6 +150,9 @@ bindings = [
     { name = "UPLOAD_DO", class_name = "UploadDurableObject" }
 ]
 
-# [[env.dev.d1_databases]]
-# binding       = "img_d1"
-# database_name = "imgbed-db-dev"
+[[env.dev.d1_databases]]
+binding       = "img_index"
+database_name = "cfbed-index-dev"
+
+[env.dev.triggers]
+crons = ["*/10 * * * *"]

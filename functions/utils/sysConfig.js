@@ -83,15 +83,16 @@ const DEFAULT_OTHERS_CONFIG = {
  * @param {Array} channels - 渠道列表
  * @returns {Array} 过滤后的渠道列表
  */
-async function filterChannelsByQuota(context, channels) {
+async function filterChannelsByQuota(context, channels, sharedIndexMeta = null) {
     // 先检查是否有任何渠道启用了容量限制，如果都没启用则跳过 KV 读取
     const hasQuotaEnabled = channels.some(ch => ch.quota?.enabled && ch.quota?.limitGB);
     if (!hasQuotaEnabled) {
         return channels; // 无需读取 KV，直接返回所有渠道
     }
 
-    // 获取索引元数据（只需 1 次读取）
-    const indexMeta = await getIndexMeta(context);
+    // Hybrid quota metadata combines the legacy baseline with D1 aggregates.
+    // Reuse that complete view across all provider groups in this request.
+    const indexMeta = sharedIndexMeta || await getIndexMeta(context);
     const channelStats = indexMeta.channelStats || {};
 
     // 并行检查所有渠道的配额状态
@@ -137,10 +138,14 @@ export async function fetchUploadConfig(env, context = null) {
     // 根据容量限制过滤渠道（R2、S3、HuggingFace、WebDAV）
     // 需要 context 来调用 getIndexMeta
     if (context) {
-        settings.cfr2.channels = await filterChannelsByQuota(context, settings.cfr2.channels);
-        settings.s3.channels = await filterChannelsByQuota(context, settings.s3.channels);
-        settings.huggingface.channels = await filterChannelsByQuota(context, settings.huggingface.channels);
-        settings.webdav.channels = await filterChannelsByQuota(context, settings.webdav.channels);
+        const quotaGroups = ['cfr2', 's3', 'huggingface', 'webdav'];
+        const quotaEnabled = quotaGroups.some(group => settings[group].channels.some(
+            channel => channel.quota?.enabled && channel.quota?.limitGB,
+        ));
+        const indexMeta = quotaEnabled ? await getIndexMeta(context) : null;
+        for (const group of quotaGroups) {
+            settings[group].channels = await filterChannelsByQuota(context, settings[group].channels, indexMeta);
+        }
     }
 
     return settings;

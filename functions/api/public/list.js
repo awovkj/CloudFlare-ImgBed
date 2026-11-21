@@ -1,6 +1,7 @@
 import { fetchOthersConfig } from "../../utils/sysConfig.js";
 import { buildCorsHeaders } from '../../utils/cors.js';
 import { readIndex } from '../../utils/indexManager.js';
+import { buildListCacheKey, readListCache, writeListCache } from '../../utils/listCache.js';
 
 // CORS 跨域响应头（集中定义见 functions/utils/cors.js）
 const corsHeaders = buildCorsHeaders({ methods: 'GET, OPTIONS', headers: 'Content-Type' });
@@ -93,13 +94,16 @@ async function getPublicFileList(context, url, dir, recursive, options = {}) {
 
     // 构建缓存键（目录格式去掉末尾的/，与清除缓存时的格式一致）
     const cacheDir = dir.replace(/\/$/, '');
-    const cacheKey = `${url.origin}/api/publicFileList?dir=${cacheDir}&recursive=${recursive}&start=${safeStart}&count=${safeCount}`;
+    const cacheKey = buildListCacheKey(url.origin, 'public', {
+        dir: cacheDir,
+        recursive,
+        start: safeStart,
+        count: safeCount,
+    });
 
-    // 检查缓存中是否有记录
-    const cache = caches.default;
-    const cacheRes = await cache.match(cacheKey);
-    if (cacheRes) {
-        const data = JSON.parse(await cacheRes.text());
+    const cached = await readListCache(cacheKey);
+    if (cached && typeof cached === 'object') {
+        const data = { ...cached };
         data.fromCache = true;
         return data;
     }
@@ -134,14 +138,10 @@ async function getPublicFileList(context, url, dir, recursive, options = {}) {
         returnedCount: result.returnedCount || files.length,
     };
 
-    // 缓存结果，缓存时间为24小时
-    await cache.put(cacheKey, new Response(JSON.stringify(cacheData), {
-        headers: {
-            "Content-Type": "application/json",
-        }
-    }), {
-        expirationTtl: 24 * 60 * 60
-    });
+    // Use the real public-list route as the cache key. A short Cache-Control
+    // lifetime bounds stale data across isolates; exact keys are also tracked
+    // for immediate invalidation on upload, move, rename and delete.
+    await writeListCache(cacheKey, 'public', cacheDir, cacheData);
 
     cacheData.fromCache = false;
     return cacheData;

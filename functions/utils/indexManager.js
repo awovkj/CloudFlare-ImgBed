@@ -38,32 +38,105 @@
  */
 
 import { getDatabase, checkDatabaseConfig } from './databaseAdapter.js';
+import { getD1BindingIdentity, getD1QueryBudget, isD1QueryBudgetError, withD1QueryBudget } from './d1QueryBudget.js';
+import { getIndexCoverage } from './indexMode.js';
 import { cleanPersistedMetadata } from './metadata/metadataSecurity.js';
+import {
+    applyIndexOperationsWithReceipts,
+    assertIndexMutationRevision,
+    extractIndexRow,
+    getIndexDb,
+    getIndexMutationRevision,
+    getSqlIndexMeta,
+    INDEX_FILE_COLUMNS,
+    INDEX_WRITE_BATCH_SIZE,
+    INDEX_STATE_ID,
+    isIndexReady,
+    markIndexNotReady,
+    prepareIndexDelete,
+    putIndexRows,
+} from './indexSql.js';
+import {
+    advanceWorkerIndexRebuild,
+    getWorkerIndexRebuildState,
+    isWorkerIndexRebuildPending,
+} from './indexWorkerRebuild.js';
+import * as sqlIndexQuery from './indexQuery.js';
+import { queryHybridMeta } from './indexHybridQuery.js';
+import { filterIndexFiles } from './indexFilter.js';
+import {
+    appendPendingOperations,
+    createIndexOperation,
+    flushPendingOperations,
+    readLegacyIndexOperations,
+    readPendingOperations,
+    removePendingOperations,
+    splitIndexOperationForD1,
+} from './indexPending.js';
 
 const INDEX_KEY = 'manage@index';
 const INDEX_META_KEY = 'manage@index@meta'; // 索引元数据键
-const OPERATION_KEY_PREFIX = 'manage@index@operation_';
 // D1 单字段限制 2MB，KV 限制 25MB，根据数据库类型动态设置
 const INDEX_CHUNK_SIZE_D1 = 500; // D1 数据库分块大小
 const INDEX_CHUNK_SIZE_KV = 5000; // KV 存储分块大小
-const KV_LIST_LIMIT = 1000; // 数据库列出批量大小
 const BATCH_SIZE = 10; // 批量处理大小
-const INDEX_MEMORY_CACHE_TTL_MS = 5000;
-// 单次合并的最大操作数：过大可能导致 Worker CPU 时间超限，过小则递归 fetch 开销大
-const MAX_OPERATION_COUNT = 200;
-// 操作日志 TTL：防止合并失败时操作记录永久残留占用存储
-const OPERATION_TTL_SECONDS = 7 * 24 * 60 * 60; // 7 天
+const INDEX_MEMORY_CACHE_TTL_MS = 60_000;
+const INDEX_STORAGE_VERSION = 3;
+const INDEX_BUCKET_COUNT = 64;
+const INDEX_BUCKET_KEY_PREFIX = 'manage@index@bucket_';
+const INDEX_BUCKET_RETIREMENT_DELAY_MS = 5 * 60 * 1000;
+const INDEX_BUCKET_RETIREMENT_CLEANUP_LIMIT = 16;
+const INDEX_BUCKET_RETIREMENT_LEDGER_LIMIT = 512;
+const LEGACY_OPERATION_KEY_PREFIX = 'manage@index@operation_';
+const INDEX_REPAIR_KEY = 'manage@index@repair';
+const D1_INDEX_REPAIR_KEY = 'manage@index@d1_repair_cursor_v1';
+const KV_LIST_LIMIT = 1000;
+const MAX_LEGACY_OPERATION_COUNT = 200;
+const DEFAULT_FALLBACK_LEGACY_BATCHES = 5;
+const DEFAULT_RECONCILE_PAGES = 1;
+const DEDICATED_RECONCILE_STATE_VERSION = 2;
+const DEDICATED_RECONCILE_WRITE_ATTEMPTS = 3;
+const REBUILD_PENDING_DRAIN_LIMIT = 500;
+const REBUILD_PENDING_DRAIN_MAX_ROUNDS = 40;
+const OPERATION_CLEANUP_BATCH = 200;
 // 合并协作点间隔：每处理 N 条操作让出一次事件循环
 const MERGE_YIELD_INTERVAL = 50;
 
-let indexMemoryCache = {
-    value: null,
-    expiresAt: 0
-};
+const indexMemoryCaches = new WeakMap();
+const indexMutationLocks = new WeakMap();
 
-// 短 TTL 内跳过挂起操作检查：readIndex 每次都要 list 一遍操作前缀，
-// 该标记在确认无挂起操作后短暂生效，新操作写入（本隔离实例）时立即失效
-let noPendingOpsUntil = 0;
+function getIndexCacheKey(env) {
+    return env.img_url || getD1BindingIdentity(env.img_d1) || env;
+}
+
+function getIndexMemoryCache(env) {
+    return indexMemoryCaches.get(getIndexCacheKey(env)) || null;
+}
+
+function setIndexMemoryCache(env, value) {
+    indexMemoryCaches.set(getIndexCacheKey(env), {
+        value,
+        expiresAt: Date.now() + INDEX_MEMORY_CACHE_TTL_MS,
+    });
+}
+
+function invalidateIndexMemoryCache(env) {
+    indexMemoryCaches.delete(getIndexCacheKey(env));
+}
+
+function withIndexMutationLock(env, task) {
+    const key = getIndexCacheKey(env);
+    const previous = indexMutationLocks.get(key) || Promise.resolve();
+    const next = previous.catch(() => {}).then(task);
+    indexMutationLocks.set(key, next);
+    const cleanup = () => {
+        if (indexMutationLocks.get(key) === next) {
+            indexMutationLocks.delete(key);
+        }
+    };
+    next.then(cleanup, cleanup);
+    return next;
+}
 
 /**
  * 根据数据库类型获取索引分块大小
@@ -73,6 +146,197 @@ let noPendingOpsUntil = 0;
 export function getIndexChunkSize(env) {
     const config = checkDatabaseConfig(env);
     return config.usingD1 ? INDEX_CHUNK_SIZE_D1 : INDEX_CHUNK_SIZE_KV;
+}
+
+function getIndexBucketId(fileId) {
+    // FNV-1a is deterministic across isolates and keeps a file in the same
+    // bucket as the index grows. Bucket count stays fixed while only non-empty
+    // buckets are listed in metadata.
+    let hash = 0x811c9dc5;
+    const value = String(fileId || '');
+    for (let index = 0; index < value.length; index++) {
+        hash ^= value.charCodeAt(index);
+        hash = Math.imul(hash, 0x01000193);
+    }
+    return (hash >>> 0) % INDEX_BUCKET_COUNT;
+}
+
+function createIndexRevision() {
+    const random = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : Math.random().toString(36).slice(2, 14);
+    return `${Date.now()}_${random}`;
+}
+
+function getMetadataBucketKeys(metadata) {
+    if (!metadata || typeof metadata !== 'object') return null;
+    if (metadata.bucketKeys && typeof metadata.bucketKeys === 'object' &&
+        !Array.isArray(metadata.bucketKeys)) {
+        return metadata.bucketKeys;
+    }
+    if (Array.isArray(metadata.bucketIds)) {
+        return Object.fromEntries(metadata.bucketIds.map(bucketId =>
+            [String(bucketId), `${INDEX_BUCKET_KEY_PREFIX}${bucketId}`]
+        ));
+    }
+    return null;
+}
+
+function validateVersionedBucketLayout(metadata) {
+    if (!metadata || metadata.storageVersion !== INDEX_STORAGE_VERSION) {
+        return null;
+    }
+
+    const bucketKeys = getMetadataBucketKeys(metadata);
+    if (!bucketKeys) {
+        throw new Error('Index metadata declares v3 storage without bucketKeys');
+    }
+
+    const seenBucketIds = new Set();
+    const seenBucketKeys = new Set();
+    const entries = Object.entries(bucketKeys).map(([rawBucketId, key]) => {
+        const bucketId = Number(rawBucketId);
+        if (!Number.isInteger(bucketId) ||
+            bucketId < 0 ||
+            bucketId >= INDEX_BUCKET_COUNT ||
+            String(bucketId) !== rawBucketId) {
+            throw new Error(`Index metadata contains an invalid bucket id: ${rawBucketId}`);
+        }
+        if (typeof key !== 'string' || !key.startsWith(INDEX_BUCKET_KEY_PREFIX)) {
+            throw new Error(`Index metadata contains an invalid bucket key for id ${bucketId}`);
+        }
+
+        const suffix = key.slice(INDEX_BUCKET_KEY_PREFIX.length);
+        const keyMatch = /^(\d+)(?:_v.+)?$/.exec(suffix);
+        if (!keyMatch || Number(keyMatch[1]) !== bucketId) {
+            throw new Error(
+                `Index bucket key ${key} does not belong to bucket id ${bucketId}`
+            );
+        }
+        if (seenBucketIds.has(bucketId)) {
+            throw new Error(`Index metadata contains duplicate bucket id: ${bucketId}`);
+        }
+        if (seenBucketKeys.has(key)) {
+            throw new Error(`Index metadata references bucket key more than once: ${key}`);
+        }
+
+        seenBucketIds.add(bucketId);
+        seenBucketKeys.add(key);
+        return { bucketId, key };
+    }).sort((left, right) => left.bucketId - right.bucketId);
+
+    if (metadata.bucketIds !== undefined) {
+        if (!Array.isArray(metadata.bucketIds)) {
+            throw new Error('Index metadata contains an invalid bucketIds list');
+        }
+        const bucketIds = metadata.bucketIds.map(rawBucketId => {
+            const bucketId = Number(rawBucketId);
+            if (!Number.isInteger(bucketId) ||
+                bucketId < 0 ||
+                bucketId >= INDEX_BUCKET_COUNT) {
+                throw new Error(`Index metadata contains an invalid bucketIds value: ${rawBucketId}`);
+            }
+            return bucketId;
+        });
+        const uniqueBucketIds = [...new Set(bucketIds)].sort((left, right) => left - right);
+        if (uniqueBucketIds.length !== bucketIds.length ||
+            uniqueBucketIds.length !== entries.length ||
+            uniqueBucketIds.some((bucketId, index) => bucketId !== entries[index].bucketId)) {
+            throw new Error('Index metadata bucketIds do not match bucketKeys');
+        }
+    }
+
+    return entries;
+}
+
+function getCurrentBucketKeys(metadata) {
+    const bucketKeys = getMetadataBucketKeys(metadata);
+    if (!bucketKeys) return [];
+    return [...new Set(Object.values(bucketKeys)
+        .filter(key => typeof key === 'string' && key.startsWith(INDEX_BUCKET_KEY_PREFIX))
+    )];
+}
+
+function getRetiredBucketKeys(metadata) {
+    const retired = metadata?.retiredBucketKeys;
+    if (!retired || typeof retired !== 'object' || Array.isArray(retired)) {
+        return {};
+    }
+
+    return Object.fromEntries(Object.entries(retired)
+        .filter(([key, timestamp]) =>
+            typeof key === 'string' &&
+            key.startsWith(INDEX_BUCKET_KEY_PREFIX) &&
+            Number.isFinite(Number(timestamp)) &&
+            Number(timestamp) > 0
+        )
+        .map(([key, timestamp]) => [key, Math.round(Number(timestamp))])
+        .sort((left, right) => left[1] - right[1] || left[0].localeCompare(right[0]))
+        .slice(-INDEX_BUCKET_RETIREMENT_LEDGER_LIMIT)
+    );
+}
+
+function boundRetiredBucketKeys(retired) {
+    return Object.fromEntries(Object.entries(retired)
+        .sort((left, right) => left[1] - right[1] || left[0].localeCompare(right[0]))
+        .slice(-INDEX_BUCKET_RETIREMENT_LEDGER_LIMIT)
+    );
+}
+
+/**
+ * Retire old bucket revisions only after every current reader has had ample
+ * time to finish. Cleanup uses the latest metadata as a fence so a stale
+ * writer's key is never deleted while its committed snapshot references it.
+ * Deletion work is bounded and adds one metadata read only when cleanup is due.
+ */
+async function cleanupRetiredBucketKeys(db, retired, referencedKeys, now) {
+    for (const key of Object.keys(retired)) {
+        if (referencedKeys.has(key)) delete retired[key];
+    }
+
+    const eligible = Object.entries(retired)
+        .filter(([key, timestamp]) =>
+            !referencedKeys.has(key) &&
+            now - timestamp >= INDEX_BUCKET_RETIREMENT_DELAY_MS
+        )
+        .sort((left, right) => left[1] - right[1] || left[0].localeCompare(right[0]));
+    if (eligible.length === 0) {
+        return { deleted: 0 };
+    }
+
+    let latestMetadata;
+    try {
+        const raw = await db.get(INDEX_META_KEY);
+        latestMetadata = raw ? JSON.parse(raw) : null;
+        validateVersionedBucketLayout(latestMetadata);
+    } catch (error) {
+        console.warn('Skipping retired index bucket cleanup:', error?.message || error);
+        return { deleted: 0 };
+    }
+
+    const latestRetired = getRetiredBucketKeys(latestMetadata);
+    for (const [key, timestamp] of Object.entries(latestRetired)) {
+        retired[key] = Math.min(Number(retired[key]) || timestamp, timestamp);
+    }
+
+    const latestReferencedKeys = new Set(getCurrentBucketKeys(latestMetadata));
+    const candidates = Object.entries(retired)
+        .filter(([key, timestamp]) =>
+            !referencedKeys.has(key) &&
+            !latestReferencedKeys.has(key) &&
+            now - timestamp >= INDEX_BUCKET_RETIREMENT_DELAY_MS
+        )
+        .sort((left, right) => left[1] - right[1] || left[0].localeCompare(right[0]))
+        .slice(0, INDEX_BUCKET_RETIREMENT_CLEANUP_LIMIT);
+
+    const results = await Promise.allSettled(candidates.map(([key]) => db.delete(key)));
+    let deleted = 0;
+    results.forEach((result, index) => {
+        if (result.status !== 'fulfilled') return;
+        delete retired[candidates[index][0]];
+        deleted++;
+    });
+    return { deleted };
 }
 
 /**
@@ -319,11 +583,43 @@ export async function batchMoveFilesInIndex(context, moveOperations) {
  * @returns {Object} 合并结果
  */
 export async function mergeOperationsToIndex(context, options = {}) {
-    const { request } = context;
-    const { cleanupAfterMerge = true } = options;
+    return withIndexMutationLock(context?.env || context, () =>
+        mergeOperationsToIndexUnlocked(context, options)
+    );
+}
+
+async function mergeOperationsToIndexUnlocked(context, options = {}) {
+    const {
+        cleanupAfterMerge = true,
+        includeLegacyOperations = false,
+        legacyLimit = MAX_LEGACY_OPERATION_COUNT,
+    } = options;
+    const normalizedLegacyLimit = Number.isSafeInteger(Number(legacyLimit)) &&
+        Number(legacyLimit) > 0
+        ? Math.min(Number(legacyLimit), MAX_LEGACY_OPERATION_COUNT)
+        : MAX_LEGACY_OPERATION_COUNT;
     
     try {
         console.log('Starting operations merge...');
+
+        const indexDb = getIndexDb(context.env);
+        const coverage = indexDb ? await getIndexCoverage(indexDb) : null;
+        if (coverage?.ready) {
+            return await flushPendingOperations(context, 500, {
+                includeLegacyOperations,
+            });
+        }
+        if (coverage?.mode === 'hybrid') {
+            return { success: true, skipped: true, reason: 'HYBRID_INDEX_PAUSED' };
+        }
+        if (indexDb && isWorkerIndexRebuildPending(await getWorkerIndexRebuildState(indexDb))) {
+            return {
+                success: true,
+                skipped: true,
+                rebuildPending: true,
+                message: 'Pending journals retained until the dedicated index rebuild completes',
+            };
+        }
         
         // 获取当前索引
         const currentIndex = await getIndex(context);
@@ -335,15 +631,38 @@ export async function mergeOperationsToIndex(context, options = {}) {
             };
         }
 
-        // 获取所有待处理的操作
-        const operationsResult = await getAllPendingOperations(context, currentIndex.lastOperationId);
-
-        const operations = operationsResult.operations;
-        const isALLOperations = operationsResult.isAll;
+        // New single-key operations are always processed. When D1 is
+        // unavailable, runIndexMaintenance drives bounded per-operation scans
+        // so changes made in another isolate are not hidden until an hourly
+        // maintenance pass.
+        const [pendingOperations, legacyOperations] = await Promise.all([
+            readPendingOperations(context).catch(error => {
+                console.warn('Failed to read pending index operations:', error?.message || error);
+                return [];
+            }),
+            includeLegacyOperations
+                ? readLegacyIndexOperations(context, {
+                    limit: normalizedLegacyLimit,
+                }).catch(error => {
+                    console.warn('Failed to read legacy index operations:', error?.message || error);
+                    return [];
+                })
+                : Promise.resolve([]),
+        ]);
+        const operationMap = new Map();
+        for (const operation of [...pendingOperations, ...legacyOperations]) {
+            operationMap.set(operation.id, operation);
+        }
+        const allOperations = [...operationMap.values()].sort((a, b) =>
+            (a.timestamp || 0) - (b.timestamp || 0) || a.id.localeCompare(b.id)
+        );
+        const operations = allOperations.slice(0, normalizedLegacyLimit);
+        const isALLOperations = operations.length === allOperations.length;
+        const legacyHasMore = includeLegacyOperations &&
+            legacyOperations.length >= normalizedLegacyLimit;
 
         if (operations.length === 0) {
             console.log('No pending operations to merge');
-            noPendingOpsUntil = Date.now() + INDEX_MEMORY_CACHE_TTL_MS;
             return {
                 success: true,
                 processedOperations: 0,
@@ -353,9 +672,6 @@ export async function mergeOperationsToIndex(context, options = {}) {
 
         console.log(`Found ${operations.length} pending operations to merge. Is all operations: ${isALLOperations}, if there are remaining operations they will be processed in the next merge.`);
 
-        // 按时间戳排序操作，确保按正确顺序应用
-        operations.sort((a, b) => a.timestamp - b.timestamp);
-
         // 创建索引的副本进行操作
         const workingIndex = currentIndex;
         let operationsProcessed = 0;
@@ -364,6 +680,7 @@ export async function mergeOperationsToIndex(context, options = {}) {
         let movedCount = 0;
         let updatedCount = 0;
         const processedOperationIds = [];
+        const dirtyFileIds = new Set();
 
         // 应用每个操作
         for (const operation of operations) {
@@ -373,32 +690,46 @@ export async function mergeOperationsToIndex(context, options = {}) {
                         const addResult = applyAddOperation(workingIndex, operation.data);
                         if (addResult.added) addedCount++;
                         if (addResult.updated) updatedCount++;
+                        if (operation.data.fileId) dirtyFileIds.add(operation.data.fileId);
                         break;
                         
                     case 'remove':
                         if (applyRemoveOperation(workingIndex, operation.data)) {
                             removedCount++;
                         }
+                        if (operation.data.fileId) dirtyFileIds.add(operation.data.fileId);
                         break;
                         
                     case 'move':
                         if (applyMoveOperation(workingIndex, operation.data)) {
                             movedCount++;
                         }
+                        if (operation.data.originalFileId) dirtyFileIds.add(operation.data.originalFileId);
+                        if (operation.data.newFileId) dirtyFileIds.add(operation.data.newFileId);
                         break;
                         
                     case 'batch_add':
                         const batchAddResult = applyBatchAddOperation(workingIndex, operation.data);
                         addedCount += batchAddResult.addedCount;
                         updatedCount += batchAddResult.updatedCount;
+                        for (const file of operation.data.files || []) {
+                            if (file.fileId) dirtyFileIds.add(file.fileId);
+                        }
                         break;
                         
                     case 'batch_remove':
                         removedCount += applyBatchRemoveOperation(workingIndex, operation.data);
+                        for (const fileId of operation.data.fileIds || []) {
+                            if (fileId) dirtyFileIds.add(fileId);
+                        }
                         break;
                         
                     case 'batch_move':
                         movedCount += applyBatchMoveOperation(workingIndex, operation.data);
+                        for (const move of operation.data.operations || []) {
+                            if (move.originalFileId) dirtyFileIds.add(move.originalFileId);
+                            if (move.newFileId) dirtyFileIds.add(move.newFileId);
+                        }
                         break;
                         
                     default:
@@ -430,7 +761,9 @@ export async function mergeOperationsToIndex(context, options = {}) {
             }
 
             // 保存更新后的索引（使用分块格式）
-            const saveSuccess = await saveChunkedIndex(context, workingIndex);
+            const saveSuccess = await saveChunkedIndex(context, workingIndex, {
+                dirtyFileIds: [...dirtyFileIds],
+            });
             if (!saveSuccess) {
                 console.error('Failed to save chunked index');
                 return {
@@ -444,36 +777,14 @@ export async function mergeOperationsToIndex(context, options = {}) {
 
         // 清理已处理的操作记录
         if (cleanupAfterMerge && processedOperationIds.length > 0) {
-            await cleanupOperations(context, processedOperationIds);
+            await Promise.all([
+                removePendingOperations(context, processedOperationIds),
+                cleanupOperations(context, processedOperationIds),
+            ]);
         }
 
-        // 如果未处理完所有操作，异步触发后续合并（不阻塞当前请求）
-        if (!isALLOperations) {
-            console.log('There are remaining operations, will process them in subsequent calls.');
-
-            try {
-                const originUrl = new URL(request.url);
-                const mergeUrl = `${originUrl.protocol}//${originUrl.host}/api/manage/list?action=merge-operations`;
-                const headers = new Headers(request.headers);
-
-                // 用 waitUntil 异步触发，不阻塞当前响应
-                if (context.waitUntil) {
-                    context.waitUntil(
-                        fetch(mergeUrl, { method: 'GET', headers }).catch(e =>
-                            console.warn('Failed to trigger subsequent merge:', e.message)
-                        )
-                    );
-                } else {
-                    // 无 waitUntil 时退化为 fire-and-forget
-                    fetch(mergeUrl, { method: 'GET', headers }).catch(e =>
-                        console.warn('Failed to trigger subsequent merge:', e.message)
-                    );
-                }
-            } catch (e) {
-                console.warn('Failed to schedule subsequent merge:', e.message);
-            }
-
-            // 即使还有未处理的操作，当前批次已成功合并并保存，返回 success
+        // Remaining operations are left for the next scheduled merge.
+        if (!isALLOperations || legacyHasMore) {
             return {
                 success: true,
                 processedOperations: operationsProcessed,
@@ -483,6 +794,7 @@ export async function mergeOperationsToIndex(context, options = {}) {
                 movedCount,
                 totalFiles: workingIndex.totalCount,
                 hasRemainingOperations: true,
+                legacyHasMore,
             };
         }
 
@@ -493,7 +805,8 @@ export async function mergeOperationsToIndex(context, options = {}) {
             updatedCount,
             removedCount,
             movedCount,
-            totalFiles: workingIndex.totalCount
+            totalFiles: workingIndex.totalCount,
+            hasRemainingOperations: false,
         };
 
         console.log('Operations merge completed:', result);
@@ -506,6 +819,746 @@ export async function mergeOperationsToIndex(context, options = {}) {
             error: error.message
         };
     }
+}
+
+/**
+ * Scheduled entry point for the bounded pending journal queue.
+ */
+export async function flushPending(contextOrEnv) {
+    return flushPendingOperations(contextOrEnv, 500);
+}
+
+/**
+ * Cron entry point. New operations are flushed every 10 minutes. A ready D1
+ * index scans per-operation journals hourly; without a ready index, the
+ * fallback KV path drains bounded journal batches every 10 minutes.
+ */
+export async function runIndexMaintenance(context, options = {}) {
+    context = { ...context, env: withD1QueryBudget(context.env) };
+    const includeLegacyOperations = Boolean(options.includeLegacyOperations);
+    const reconcileMetadata = Boolean(options.reconcileMetadata);
+    const indexDb = getIndexDb(context.env);
+    const coverage = indexDb ? await getIndexCoverage(indexDb) : null;
+    if (coverage?.mode === 'hybrid') {
+        if (!coverage.ready) {
+            return { success: true, skipped: true, reason: 'HYBRID_INDEX_PAUSED' };
+        }
+        // Keep the legacy snapshot in place. A full metadata scan here would
+        // gradually import every old file, defeating the no-migration mode.
+        const result = await flushPendingOperations(context, 500, { includeLegacyOperations });
+        return {
+            ...result,
+            source: 'hybrid',
+            reconciliationSkipped: true,
+            reconciliationReason: 'LEGACY_DATA_NOT_MIGRATED',
+        };
+    }
+    const rebuildState = indexDb ? await getWorkerIndexRebuildState(indexDb) : null;
+    if (isWorkerIndexRebuildPending(rebuildState)) {
+        if (!includeLegacyOperations) {
+            return {
+                success: true,
+                skipped: true,
+                rebuildPending: true,
+                rebuildPhase: rebuildState.phase,
+                d1QueryBudget: getD1QueryBudget(context.env)?.snapshot(),
+            };
+        }
+        const result = await advanceWorkerIndexRebuild(context, { state: rebuildState, resumeOnly: true });
+        return finishWorkerIndexRebuild(context, indexDb, result);
+    }
+    if (!coverage?.ready) {
+        const mergeResult = await drainFallbackIndexOperations(context, {
+            legacyLimit: options.legacyLimit,
+            maxBatches: options.fallbackLegacyBatches,
+        });
+        if (!reconcileMetadata || !mergeResult.success) return mergeResult;
+
+        const reconciliation = await reconcileIndexMetadata(context, {
+            maxPages: options.reconcileMaxPages,
+            pageSize: options.reconcilePageSize,
+            restartIntervalMs: options.reconcileRestartIntervalMs,
+        });
+        return {
+            ...mergeResult,
+            success: reconciliation.success,
+            metadataScanned: reconciliation.scanned,
+            indexScanned: reconciliation.indexScanned,
+            metadataAdded: reconciliation.added,
+            metadataUpdated: reconciliation.updated,
+            metadataRemoved: reconciliation.removed,
+            repairCursor: reconciliation.cursor,
+            repairComplete: reconciliation.complete,
+            reconciliationError: reconciliation.error,
+        };
+    }
+
+    const mergeResult = await flushPendingOperations(context, 500, {
+        includeLegacyOperations,
+    });
+    if (!reconcileMetadata || !mergeResult.success) return mergeResult;
+
+    const reconciliation = await reconcileIndexMetadata(context, {
+        maxPages: options.reconcileMaxPages,
+        pageSize: options.reconcilePageSize,
+        restartIntervalMs: options.reconcileRestartIntervalMs,
+    });
+    return {
+        ...mergeResult,
+        success: reconciliation.success,
+        metadataScanned: reconciliation.scanned,
+        indexScanned: reconciliation.indexScanned,
+        metadataAdded: reconciliation.added,
+        metadataUpdated: reconciliation.updated,
+        metadataRemoved: reconciliation.removed,
+        reconciliationSkipped: reconciliation.skipped,
+        repairCursor: reconciliation.cursor,
+        repairComplete: reconciliation.complete,
+        reconciliationError: reconciliation.error,
+    };
+}
+
+async function drainFallbackIndexOperations(context, options = {}) {
+    const maxBatches = Number.isSafeInteger(Number(options.maxBatches)) &&
+        Number(options.maxBatches) > 0
+        ? Math.min(Number(options.maxBatches), DEFAULT_FALLBACK_LEGACY_BATCHES)
+        : DEFAULT_FALLBACK_LEGACY_BATCHES;
+    const aggregateKeys = [
+        'processedOperations',
+        'addedCount',
+        'updatedCount',
+        'removedCount',
+        'movedCount',
+    ];
+    let aggregate = null;
+    let batches = 0;
+
+    while (batches < maxBatches) {
+        const result = await mergeOperationsToIndex(context, {
+            includeLegacyOperations: true,
+            legacyLimit: options.legacyLimit,
+        });
+        batches += 1;
+        if (!aggregate) {
+            aggregate = {
+                ...result,
+                ...Object.fromEntries(aggregateKeys.map(key => [
+                    key,
+                    Number(result?.[key]) || 0,
+                ])),
+            };
+        } else {
+            aggregate = {
+                ...aggregate,
+                ...result,
+                ...Object.fromEntries(aggregateKeys.map(key => [
+                    key,
+                    (Number(aggregate[key]) || 0) +
+                        (Number(result?.[key]) || 0),
+                ])),
+            };
+        }
+
+        if (!result?.success || !result.hasRemainingOperations) break;
+    }
+
+    return {
+        ...(aggregate || {}),
+        fallbackBatches: batches,
+    };
+}
+
+/**
+ * Reconcile the fallback KV index with file metadata in bounded pages.
+ *
+ * This is a Cron-only repair path. It adds files that reached KV while the
+ * dedicated D1 index was enabled but never made it into the older base index.
+ * A durable cursor lets large bindings finish over several scheduled runs.
+ */
+export async function reconcileIndexMetadata(context, options = {}) {
+    const { env } = context;
+    const indexDb = getIndexDb(env);
+    const coverage = indexDb ? await getIndexCoverage(indexDb) : null;
+    if (coverage?.mode === 'hybrid') {
+        return {
+            success: true,
+            skipped: true,
+            scanned: 0,
+            added: 0,
+            updated: 0,
+            removed: 0,
+            complete: true,
+            reason: 'LEGACY_DATA_NOT_MIGRATED',
+        };
+    }
+    if (coverage?.ready) {
+        return reconcileDedicatedIndexMetadata(context, options);
+    }
+
+    const db = getDatabase(env);
+    const maxPages = Number.isSafeInteger(Number(options.maxPages)) && Number(options.maxPages) > 0
+        ? Math.min(Number(options.maxPages), 100)
+        : DEFAULT_RECONCILE_PAGES;
+    const pageSize = Number.isSafeInteger(Number(options.pageSize)) && Number(options.pageSize) > 0
+        ? Math.min(Number(options.pageSize), KV_LIST_LIMIT)
+        : KV_LIST_LIMIT;
+    const restartIntervalMs = Number.isFinite(Number(options.restartIntervalMs)) &&
+        Number(options.restartIntervalMs) > 0
+        ? Number(options.restartIntervalMs)
+        : 24 * 60 * 60 * 1000;
+    const now = Date.now();
+
+    let repairState = null;
+    try {
+        const rawState = await db.get(INDEX_REPAIR_KEY);
+        repairState = rawState ? JSON.parse(rawState) : null;
+    } catch {
+        repairState = null;
+    }
+    const restart = Boolean(options.restart) ||
+        !repairState ||
+        (repairState.complete && now - (Number(repairState.completedAt) || 0) >= restartIntervalMs);
+    if (repairState?.complete && !restart) {
+        return {
+            success: true,
+            skipped: true,
+            scanned: Math.max(0, Number(repairState.scanned) || 0),
+            added: 0,
+            cursor: null,
+            complete: true,
+        };
+    }
+    let cursor = restart ? null : repairState.cursor || null;
+    let scanned = restart ? 0 : Math.max(0, Number(repairState.scanned) || 0);
+    let added = restart ? 0 : Math.max(0, Number(repairState.added) || 0);
+    const startedAt = restart ? now : Number(repairState.startedAt) || now;
+
+    const currentIndex = await getIndex(context);
+    if (!currentIndex.success) {
+        return {
+            success: false,
+            scanned,
+            added,
+            cursor,
+            complete: false,
+            error: 'Failed to load the fallback index',
+        };
+    }
+
+    const workingIndex = {
+        ...currentIndex,
+        files: currentIndex.files.slice(),
+    };
+    const existingIds = new Set(workingIndex.files.map(file => file.id));
+    const addedFileIds = [];
+    let pagesScanned = 0;
+    let complete = false;
+    let retriedFromStart = false;
+    let listError = null;
+
+    while (pagesScanned < maxPages) {
+        let response;
+        try {
+            response = await db.list({
+                limit: pageSize,
+                ...(cursor ? { cursor } : {}),
+            });
+        } catch (error) {
+            if (cursor && !retriedFromStart) {
+                cursor = null;
+                scanned = 0;
+                added = 0;
+                addedFileIds.length = 0;
+                existingIds.clear();
+                for (const file of currentIndex.files) existingIds.add(file.id);
+                retriedFromStart = true;
+                continue;
+            }
+            listError = error?.message || String(error);
+            break;
+        }
+        if (!response || !Array.isArray(response.keys)) {
+            listError = 'Invalid database listing';
+            break;
+        }
+
+        pagesScanned++;
+        scanned += response.keys.length;
+        for (const item of response.keys) {
+            if (item.name.startsWith('manage@') || item.name.startsWith('chunk_')) continue;
+            if (!item.metadata || !item.metadata.TimeStamp) continue;
+            if (existingIds.has(item.name)) continue;
+            existingIds.add(item.name);
+            workingIndex.files.push({
+                id: item.name,
+                metadata: cleanPersistedMetadata(item.metadata),
+            });
+            added++;
+            addedFileIds.push(item.name);
+        }
+
+        cursor = response.cursor || null;
+        if (response.list_complete !== false) {
+            complete = true;
+            break;
+        }
+        if (!cursor) {
+            listError = 'Incomplete database listing';
+            break;
+        }
+    }
+
+    if (addedFileIds.length > 0) {
+        workingIndex.files.sort((left, right) =>
+            (right.metadata?.TimeStamp || 0) - (left.metadata?.TimeStamp || 0) ||
+            left.id.localeCompare(right.id)
+        );
+        workingIndex.totalCount = workingIndex.files.length;
+        workingIndex.lastUpdated = now;
+    }
+
+    const needsPersist = addedFileIds.length > 0 || currentIndex.ephemeral === true;
+    if (needsPersist) {
+        const saved = await saveChunkedIndex(context, workingIndex, {
+            ...(currentIndex.ephemeral === true
+                ? {}
+                : { dirtyFileIds: addedFileIds }),
+        });
+        if (!saved) {
+            return {
+                success: false,
+                scanned,
+                added,
+                cursor,
+                complete,
+                error: 'Failed to save reconciled fallback index',
+            };
+        }
+    }
+
+    const nextRepairState = {
+        version: 1,
+        startedAt,
+        updatedAt: now,
+        cursor: complete || listError ? null : cursor,
+        scanned,
+        added,
+        complete,
+        ...(complete ? { completedAt: now } : {}),
+    };
+    try {
+        await db.put(INDEX_REPAIR_KEY, JSON.stringify(nextRepairState));
+    } catch (error) {
+        return {
+            success: false,
+            scanned,
+            added,
+            cursor,
+            complete,
+            error: error?.message || String(error),
+        };
+    }
+
+    if (listError) {
+        return {
+            success: false,
+            scanned,
+            added,
+            cursor,
+            complete: false,
+            error: listError,
+        };
+    }
+    return {
+        success: true,
+        scanned,
+        added,
+        cursor: nextRepairState.cursor,
+        complete,
+    };
+}
+
+/**
+ * Reconcile both directions in bounded passes:
+ *
+ * 1. KV metadata -> D1: insert missing rows and refresh stale search columns.
+ * 2. D1 -> KV metadata: remove rows whose metadata key no longer exists.
+ *
+ * The first pass uses the KV list cursor. The second pass uses an `id` keyset
+ * cursor and checks each candidate with a metadata read. Two durable cursors
+ * let a large binding finish over several Cron runs without materializing the
+ * library in one invocation. Only after both passes complete is the repair
+ * marked complete and eligible for the daily restart interval.
+ */
+async function reconcileDedicatedIndexMetadata(context, options = {}) {
+    const { env } = context;
+    const indexDb = getIndexDb(env);
+    const db = getDatabase(env);
+    const maxPages = Number.isSafeInteger(Number(options.maxPages)) && Number(options.maxPages) > 0
+        ? Math.min(Number(options.maxPages), 100)
+        : DEFAULT_RECONCILE_PAGES;
+    const pageSize = Number.isSafeInteger(Number(options.pageSize)) && Number(options.pageSize) > 0
+        ? Math.min(Number(options.pageSize), KV_LIST_LIMIT)
+        : KV_LIST_LIMIT;
+    const restartIntervalMs = Number.isFinite(Number(options.restartIntervalMs)) &&
+        Number(options.restartIntervalMs) > 0
+        ? Number(options.restartIntervalMs)
+        : 24 * 60 * 60 * 1000;
+    const now = typeof options.now === 'function' ? options.now() : Date.now();
+
+    let previousState = null;
+    try {
+        const rawState = await db.get(D1_INDEX_REPAIR_KEY);
+        previousState = rawState ? JSON.parse(rawState) : null;
+    } catch {
+        previousState = null;
+    }
+
+    const previousVersion = Number(previousState?.version) || 1;
+    const compatibleState = previousVersion === DEDICATED_RECONCILE_STATE_VERSION
+        ? previousState
+        : null;
+    const completedRecently = compatibleState?.complete === true &&
+        !options.restart &&
+        now - (Number(compatibleState.completedAt) || 0) < restartIntervalMs;
+    if (completedRecently) {
+        return {
+            success: true,
+            skipped: true,
+            scanned: Math.max(0, Number(compatibleState.scanned) || 0),
+            indexScanned: Math.max(0, Number(compatibleState.indexScanned) || 0),
+            added: Math.max(0, Number(compatibleState.added) || 0),
+            updated: Math.max(0, Number(compatibleState.updated) || 0),
+            removed: Math.max(0, Number(compatibleState.removed) || 0),
+            cursor: null,
+            complete: true,
+            source: 'd1',
+        };
+    }
+
+    // A version upgrade forces a new two-pass sweep. Reusing v1's single
+    // metadata cursor would skip the newly introduced ghost audit.
+    const restart = Boolean(options.restart) ||
+        !compatibleState ||
+        (compatibleState.complete &&
+            now - (Number(compatibleState.completedAt) || 0) >= restartIntervalMs);
+    let kvCursor = restart ? null : compatibleState?.kvCursor || null;
+    let ghostCursor = restart ? null : compatibleState?.ghostCursor || null;
+    let metadataComplete = restart ? false : compatibleState?.metadataComplete === true;
+    let scanned = restart ? 0 : Math.max(0, Number(compatibleState?.scanned) || 0);
+    let indexScanned = restart
+        ? 0
+        : Math.max(0, Number(compatibleState?.indexScanned) || 0);
+    let added = restart ? 0 : Math.max(0, Number(compatibleState?.added) || 0);
+    let updated = restart ? 0 : Math.max(0, Number(compatibleState?.updated) || 0);
+    let removed = restart ? 0 : Math.max(0, Number(compatibleState?.removed) || 0);
+    const startedAt = restart
+        ? now
+        : Number(compatibleState?.startedAt) || now;
+    let pagesScanned = 0;
+    let ghostPagesScanned = 0;
+    let complete = false;
+
+    try {
+        while (!metadataComplete && pagesScanned < maxPages) {
+            const mutationRevision = await getIndexMutationRevision(indexDb);
+            const response = await db.list({
+                limit: pageSize,
+                ...(kvCursor ? { cursor: kvCursor } : {}),
+            });
+            if (!response || !Array.isArray(response.keys)) {
+                throw new Error('Invalid metadata listing');
+            }
+
+            pagesScanned++;
+            scanned += response.keys.length;
+            const entries = response.keys
+                .filter(item =>
+                    typeof item?.name === 'string' &&
+                    !item.name.startsWith('manage@') &&
+                    !item.name.startsWith('chunk_') &&
+                    item.metadata &&
+                    typeof item.metadata === 'object' &&
+                    item.metadata.TimeStamp
+                )
+                .map(item => ({
+                    id: item.name,
+                    metadata: cleanPersistedMetadata(item.metadata),
+                }));
+
+            const existingRows = await getExistingIndexRows(
+                indexDb,
+                entries.map(entry => entry.id),
+            );
+            const candidates = entries.filter(entry => {
+                const current = existingRows.get(entry.id);
+                return !current || !indexRowsMatchMetadata(current, entry.id, entry.metadata);
+            });
+            if (candidates.length > 0) {
+                const result = await reconcileDedicatedEntries(
+                    db,
+                    indexDb,
+                    candidates,
+                    existingRows,
+                    mutationRevision,
+                );
+                added += result.added;
+                updated += result.updated;
+                removed += result.removed;
+            }
+            await assertIndexMutationRevision(indexDb, mutationRevision);
+
+            const nextCursor = response.cursor || null;
+            if (response.list_complete !== false) {
+                kvCursor = null;
+                metadataComplete = true;
+                break;
+            }
+            if (!nextCursor || nextCursor === kvCursor) {
+                throw new Error('Incomplete metadata listing');
+            }
+            kvCursor = nextCursor;
+        }
+
+        while (metadataComplete && ghostPagesScanned < maxPages) {
+            const mutationRevision = await getIndexMutationRevision(indexDb);
+            const query = ghostCursor
+                ? `
+                    SELECT id
+                    FROM file_index
+                    WHERE id > ?
+                    ORDER BY id
+                    LIMIT ?
+                `
+                : `
+                    SELECT id
+                    FROM file_index
+                    ORDER BY id
+                    LIMIT ?
+                `;
+            const limit = pageSize + 1;
+            const statement = ghostCursor
+                ? indexDb.prepare(query).bind(ghostCursor, limit)
+                : indexDb.prepare(query).bind(limit);
+            const response = await statement.all();
+            const rows = (response?.results || [])
+                .filter(row => typeof row?.id === 'string' && row.id);
+            const pageRows = rows.slice(0, pageSize);
+            const hasMore = rows.length > pageSize;
+            ghostPagesScanned++;
+            indexScanned += pageRows.length;
+
+            if (pageRows.length > 0) {
+                const missingIds = await findMetadataMissingIds(
+                    db,
+                    pageRows.map(row => row.id),
+                );
+                if (missingIds.length > 0) {
+                    await removeIndexRows(indexDb, missingIds, mutationRevision);
+                    removed += missingIds.length;
+                }
+            }
+            await assertIndexMutationRevision(indexDb, mutationRevision);
+            if (pageRows.length > 0) ghostCursor = pageRows[pageRows.length - 1].id;
+
+            if (!hasMore) {
+                ghostCursor = null;
+                complete = true;
+                break;
+            }
+        }
+
+        const nextState = {
+            version: DEDICATED_RECONCILE_STATE_VERSION,
+            startedAt,
+            updatedAt: now,
+            kvCursor: metadataComplete ? null : kvCursor,
+            ghostCursor: complete ? null : ghostCursor,
+            metadataComplete,
+            scanned,
+            indexScanned,
+            added,
+            updated,
+            removed,
+            complete,
+            ...(complete ? { completedAt: now } : {}),
+        };
+        await db.put(D1_INDEX_REPAIR_KEY, JSON.stringify(nextState));
+        return {
+            success: true,
+            skipped: false,
+            scanned,
+            indexScanned,
+            added,
+            updated,
+            removed,
+            cursor: nextState.kvCursor || nextState.ghostCursor,
+            kvCursor: nextState.kvCursor,
+            ghostCursor: nextState.ghostCursor,
+            complete,
+            source: 'd1',
+        };
+    } catch (error) {
+        return {
+            success: false,
+            skipped: false,
+            scanned,
+            indexScanned,
+            added,
+            updated,
+            removed,
+            cursor: metadataComplete ? ghostCursor : kvCursor,
+            kvCursor,
+            ghostCursor,
+            complete: false,
+            source: 'd1',
+            error: error?.message || String(error),
+        };
+    }
+}
+
+async function reconcileDedicatedEntries(db, indexDb, entries, existingRows, mutationRevision) {
+    const confirmed = await confirmMetadataStillExists(db, entries);
+    const confirmedById = new Map(confirmed.map(entry => [entry.id, entry]));
+    const vanishedExistingIds = entries
+        .filter(entry => existingRows.has(entry.id) && !confirmedById.has(entry.id))
+        .map(entry => entry.id);
+    if (vanishedExistingIds.length > 0) {
+        await removeIndexRows(indexDb, vanishedExistingIds, mutationRevision);
+    }
+
+    let currentRows = await getExistingIndexRows(
+        indexDb,
+        confirmed.map(entry => entry.id),
+    );
+    let pending = confirmed.filter(entry => {
+        const current = currentRows.get(entry.id);
+        return !current || !indexRowsMatchMetadata(current, entry.id, entry.metadata);
+    });
+    const pendingIds = new Set(pending.map(entry => entry.id));
+    await putIndexRows(indexDb, pending, { mutationRevision });
+
+    let removed = vanishedExistingIds.length;
+    for (let attempt = 0; attempt <= DEDICATED_RECONCILE_WRITE_ATTEMPTS; attempt++) {
+        if (pending.length === 0) break;
+        const latest = await confirmMetadataStillExists(db, pending);
+        const latestById = new Map(latest.map(entry => [entry.id, entry]));
+        const vanishedAfterWrite = pending
+            .filter(entry => !latestById.has(entry.id))
+            .map(entry => entry.id);
+        if (vanishedAfterWrite.length > 0) {
+            await removeIndexRows(indexDb, vanishedAfterWrite, mutationRevision);
+            removed += vanishedAfterWrite.length;
+            for (const fileId of vanishedAfterWrite) pendingIds.delete(fileId);
+        }
+
+        currentRows = await getExistingIndexRows(
+            indexDb,
+            latest.map(entry => entry.id),
+        );
+        pending = latest.filter(entry => {
+            const current = currentRows.get(entry.id);
+            return !current || !indexRowsMatchMetadata(current, entry.id, entry.metadata);
+        });
+        if (pending.length > 0 && attempt < DEDICATED_RECONCILE_WRITE_ATTEMPTS) {
+            await putIndexRows(indexDb, pending, { mutationRevision });
+        }
+    }
+
+    if (pending.length > 0) {
+        throw new Error('Metadata kept changing while the D1 index was reconciled');
+    }
+
+    let added = 0;
+    let updated = 0;
+    for (const entry of confirmed) {
+        if (!pendingIds.has(entry.id)) continue;
+        const before = existingRows.get(entry.id);
+        if (!before) {
+            added++;
+        } else if (!indexRowsMatchMetadata(before, entry.id, entry.metadata)) {
+            updated++;
+        }
+    }
+    return {
+        added,
+        updated,
+        removed,
+    };
+}
+
+async function confirmMetadataStillExists(db, entries) {
+    const records = await db.getManyWithMetadata(entries.map(entry => entry.id));
+    return entries.flatMap(entry => {
+        const metadata = records.get(entry.id)?.metadata;
+        return metadata && typeof metadata === 'object' && metadata.TimeStamp
+            ? [{ id: entry.id, metadata: cleanPersistedMetadata(metadata) }]
+            : [];
+    });
+}
+
+async function findMetadataMissingIds(db, fileIds) {
+    const present = await confirmMetadataStillExists(
+        db,
+        fileIds.map(id => ({ id })),
+    );
+    const presentIds = new Set(present.map(entry => entry.id));
+    return fileIds.filter(id => !presentIds.has(id));
+}
+
+async function removeIndexRows(indexDb, fileIds, mutationRevision) {
+    // A batch_remove expands to one DELETE per ID. Keep each D1 batch within
+    // the 100-statement limit while preserving idempotent replay semantics.
+    for (let offset = 0; offset < fileIds.length; offset += INDEX_WRITE_BATCH_SIZE) {
+        await indexDb.batch(fileIds.slice(offset, offset + INDEX_WRITE_BATCH_SIZE)
+            .map(fileId => prepareIndexDelete(indexDb, fileId, { mutationRevision })));
+    }
+    await assertIndexMutationRevision(indexDb, mutationRevision);
+}
+
+async function getExistingIndexRows(indexDb, fileIds) {
+    const existing = new Map();
+    const statements = [];
+    for (let offset = 0; offset < fileIds.length; offset += INDEX_WRITE_BATCH_SIZE) {
+        const chunk = fileIds.slice(offset, offset + INDEX_WRITE_BATCH_SIZE);
+        if (chunk.length === 0) continue;
+        const placeholders = chunk.map(() => '?').join(',');
+        statements.push(indexDb.prepare(`
+            SELECT ${INDEX_FILE_COLUMNS.join(',')}
+            FROM file_index
+            WHERE id IN (${placeholders})
+        `).bind(...chunk));
+    }
+    for (let offset = 0; offset < statements.length; offset += INDEX_WRITE_BATCH_SIZE) {
+        const batch = statements.slice(offset, offset + INDEX_WRITE_BATCH_SIZE);
+        const results = batch.length > 1 && typeof indexDb.batch === 'function'
+            ? await indexDb.batch(batch)
+            : await Promise.all(batch.map(statement => statement.all()));
+        for (const result of results) {
+            for (const row of result?.results || []) {
+                if (row?.id) existing.set(row.id, row);
+            }
+        }
+    }
+    return existing;
+}
+
+function indexRowsMatchMetadata(row, fileId, metadata) {
+    const expected = extractIndexRow(fileId, metadata || {});
+    for (const column of INDEX_FILE_COLUMNS) {
+        const actualValue = row?.[column];
+        const expectedValue = expected[column];
+        if (column === 'file_size_mb') {
+            if ((Number(actualValue) || 0) !== (Number(expectedValue) || 0)) return false;
+        } else if (column === 'width' || column === 'height') {
+            if ((actualValue ?? null) !== (expectedValue ?? null)) return false;
+        } else if (column === 'size_bytes' || column === 'is_chunked' || column === 'ts') {
+            if ((Number(actualValue) || 0) !== (Number(expectedValue) || 0)) return false;
+        } else if (String(actualValue ?? '') !== String(expectedValue ?? '')) {
+            return false;
+        }
+    }
+    return true;
 }
 
 /**
@@ -526,227 +1579,45 @@ export async function mergeOperationsToIndex(context, options = {}) {
  * @param {Array<string>} options.excludeTags - 必须排除的标签数组
  * @param {boolean} options.countOnly - 仅返回总数
  * @param {boolean} options.includeSubdirFiles - 是否包含子目录下的文件
+ * @param {boolean} options.requireFullMetadata - 从元数据存储补齐 SQL 查询返回的文件
+ * @param {boolean} options.requireDedicatedIndex - 用于清空等操作，专用 D1 读取失败时拒绝 KV 回退
  */
 export async function readIndex(context, options = {}) {
     try {
-        const {
-            search = '',
-            directory = '',
-            start = 0,
-            count = 50,
-            channel = [],
-            listType = [],
-            accessStatus = [],
-            label = [],
-            fileType = [],
-            channelName = [],
-            includeTags = [],
-            excludeTags = [],
-            countOnly = false,
-            includeSubdirFiles = false
-        } = options;
-
-        // 将参数统一转换为数组形式
-        const channelArr = Array.isArray(channel) ? channel : (channel ? [channel] : []);
-        const listTypeArr = Array.isArray(listType) ? listType : (listType ? [listType] : []);
-        const accessStatusArr = Array.isArray(accessStatus) ? accessStatus : (accessStatus ? [accessStatus] : []);
-        const labelArr = Array.isArray(label) ? label : (label ? [label] : []);
-        const fileTypeArr = Array.isArray(fileType) ? fileType : (fileType ? [fileType] : []);
-        const channelNameArr = Array.isArray(channelName) ? channelName : (channelName ? [channelName] : []);
-
-        // 处理目录满足无头有尾的格式，根目录为空
-        const dirPrefix = directory === '' || directory.endsWith('/') ? directory : directory + '/';
-
-        // 处理挂起的操作（失败时不阻塞读取，使用现有索引）
-        // 短 TTL 内已确认无挂起操作时直接跳过，避免每次读取都做一遍 KV list
-        if (Date.now() >= noPendingOpsUntil) {
-            try {
-                const mergeResult = await mergeOperationsToIndex(context);
-                if (!mergeResult.success) {
-                    console.warn('Failed to merge operations, proceeding with existing index:', mergeResult.error);
-                }
-            } catch (mergeError) {
-                console.warn('Error during operations merge, proceeding with existing index:', mergeError.message);
+        const sqlResult = await sqlIndexQuery.queryIndex(context, {
+            ...options,
+            requireFullMetadata: false,
+        });
+        if (sqlResult !== null && sqlResult !== undefined) {
+            if (options.requireFullMetadata && sqlResult.files?.length) {
+                // The KV bucket snapshot is no longer maintained after D1
+                // takes over. Keep its current IDs and hydrate only the SQL
+                // result, so chat/provider-specific views cannot miss uploads
+                // by accidentally falling back to that older snapshot.
+                const db = getDatabase(context.env);
+                const records = await db.getManyWithMetadata(sqlResult.files.map(file => file.id));
+                const files = sqlResult.files.flatMap(file => {
+                    const record = records.get(file.id);
+                    if (!record || (record.value == null && !record.metadata)) return [];
+                    const { indexMetadataOnly, ...fullFile } = file;
+                    return [{
+                        ...fullFile,
+                        metadata: record.metadata || file.metadata,
+                    }];
+                });
+                return { ...sqlResult, files, returnedCount: files.length };
             }
+            return sqlResult;
+        }
+        if (options.requireDedicatedIndex) {
+            throw new Error('Dedicated index query did not return a complete result');
         }
 
-        // 获取当前索引
-        const index = await getIndex(context);
+        const index = await readLegacyIndex(context);
         if (!index.success) {
             throw new Error('Failed to get index');
         }
-
-        // 预计算过滤参数，单次遍历完成全部过滤，避免对大索引做多轮全量扫描
-        const normalizedDir = directory ? (directory.endsWith('/') ? directory : directory + '/') : '';
-        const channelLowerArr = channelArr.map(ch => ch.toLowerCase());
-        const includeTagsLower = includeTags.map(t => t.toLowerCase());
-        const excludeTagsLower = excludeTags.map(t => t.toLowerCase());
-        const searchLower = search ? search.toLowerCase() : '';
-
-        const filteredFiles = [];
-        const directFiles = [];
-        const directories = new Set();
-
-        for (const file of index.files) {
-            const meta = file.metadata;
-            const fileDir = meta.Directory ? meta.Directory : extractDirectory(file.id);
-
-            // 目录过滤
-            if (directory && !(fileDir.startsWith(normalizedDir) || meta.Directory === directory)) {
-                continue;
-            }
-
-            // 渠道过滤（支持多选，OR 逻辑）
-            if (channelLowerArr.length > 0) {
-                const fileChannelLower = meta.Channel?.toLowerCase();
-                if (!channelLowerArr.some(ch => fileChannelLower === ch)) continue;
-            }
-
-            // 列表类型过滤（黑白名单，支持多选，OR 逻辑）
-            // White=白名单, Block=黑名单, None=未设置
-            if (listTypeArr.length > 0) {
-                const fileListType = meta.ListType;
-                const matched = listTypeArr.some(lt => {
-                    if (lt === 'None') {
-                        // 未设置：ListType 为空、undefined、null 或字符串 'None'
-                        return !fileListType || fileListType === '' || fileListType === 'None';
-                    }
-                    return fileListType === lt;
-                });
-                if (!matched) continue;
-            }
-
-            // 访问状态筛选（综合判断 ListType 和 Label，支持多选，OR 逻辑）
-            // 'normal' = 正常：非已屏蔽状态
-            // 'blocked' = 已屏蔽：ListType === 'Block' || (Label === 'adult' && ListType !== 'White')
-            // 注意：白名单优先，即使 Label 是 adult，只要 ListType 是 White 就是正常
-            if (accessStatusArr.length > 0) {
-                const isBlocked = meta.ListType === 'Block' || (meta.Label === 'adult' && meta.ListType !== 'White');
-                const matched = accessStatusArr.some(status => {
-                    if (status === 'normal') return !isBlocked;
-                    if (status === 'blocked') return isBlocked;
-                    return false;
-                });
-                if (!matched) continue;
-            }
-
-            // 审查结果筛选 (label)（支持多选，OR 逻辑）
-            // 'normal' 匹配 Label 为 'everyone', 'None', '', null, undefined
-            if (labelArr.length > 0) {
-                const fileLabel = meta.Label;
-                const matched = labelArr.some(lbl => {
-                    if (lbl === 'normal') {
-                        return !fileLabel || fileLabel === '' || fileLabel === 'None' || fileLabel === 'everyone';
-                    }
-                    if (lbl === 'teen') return fileLabel === 'teen';
-                    if (lbl === 'adult') return fileLabel === 'adult';
-                    return false;
-                });
-                if (!matched) continue;
-            }
-
-            // 文件类型筛选 (fileType)（支持多选，OR 逻辑）
-            if (fileTypeArr.length > 0) {
-                const mimeType = meta.FileType || '';
-                const matched = fileTypeArr.some(ft => {
-                    if (ft === 'image') return mimeType.startsWith('image/');
-                    if (ft === 'video') return mimeType.startsWith('video/');
-                    if (ft === 'audio') return mimeType.startsWith('audio/');
-                    if (ft === 'other') {
-                        return !mimeType.startsWith('image/') &&
-                               !mimeType.startsWith('video/') &&
-                               !mimeType.startsWith('audio/');
-                    }
-                    return false;
-                });
-                if (!matched) continue;
-            }
-
-            // 渠道名称筛选 (channelName)（支持多选，OR 逻辑）
-            // 支持 "type:name" 格式（如 "TelegramNew:default"）或单独的名称
-            if (channelNameArr.length > 0) {
-                const matched = channelNameArr.some(filterValue => {
-                    if (filterValue.includes(':')) {
-                        const [type, name] = filterValue.split(':', 2);
-                        // 同时匹配渠道类型和名称（大小写敏感）
-                        return meta.Channel === type && meta.ChannelName === name;
-                    }
-                    // 只匹配名称（向后兼容）
-                    return meta.ChannelName === filterValue;
-                });
-                if (!matched) continue;
-            }
-
-            // 标签过滤（独立于搜索关键字）
-            if (includeTagsLower.length > 0 || excludeTagsLower.length > 0) {
-                const fileTags = (meta.Tags || []).map(t => t.toLowerCase());
-                if (includeTagsLower.length > 0 && !includeTagsLower.every(tag => fileTags.includes(tag))) {
-                    continue;
-                }
-                if (excludeTagsLower.length > 0 && excludeTagsLower.some(tag => fileTags.includes(tag))) {
-                    continue;
-                }
-            }
-
-            // 搜索过滤（仅关键字）
-            if (searchLower) {
-                const matchesKeyword =
-                    meta.FileName?.toLowerCase().includes(searchLower) ||
-                    file.id.toLowerCase().includes(searchLower);
-                if (!matchesKeyword) continue;
-            }
-
-            filteredFiles.push(file);
-
-            // 当前目录下的直接文件（不包含子目录文件）
-            if (fileDir === dirPrefix) {
-                directFiles.push(file);
-            }
-
-            // 提取直接子目录
-            if (fileDir && fileDir.startsWith(dirPrefix)) {
-                const relativePath = fileDir.substring(dirPrefix.length);
-                const firstSlashIndex = relativePath.indexOf('/');
-                if (firstSlashIndex !== -1) {
-                    directories.add(dirPrefix + relativePath.substring(0, firstSlashIndex));
-                }
-            }
-        }
-
-        // 如果只需要总数
-        if (countOnly) {
-            return {
-                totalCount: filteredFiles.length,
-                indexLastUpdated: index.lastUpdated
-            };
-        }
-
-        // 分页处理
-        const totalCount = filteredFiles.length;
-        const directFileCount = directFiles.length;
-
-        // 如果不包含子目录文件，获取当前目录下的直接文件
-        let resultFiles = includeSubdirFiles ? filteredFiles : directFiles;
-
-        if (count !== -1) {
-            const startIndex = Math.max(0, start);
-            const endIndex = startIndex + Math.max(1, count);
-            resultFiles = resultFiles.slice(startIndex, endIndex);
-        }
-
-        // 直接子文件夹数目
-        const directFolderCount = directories.size;
-
-        return {
-            files: resultFiles,
-            directories: Array.from(directories),
-            totalCount: totalCount,
-            directFileCount: directFileCount,
-            directFolderCount: directFolderCount,
-            indexLastUpdated: index.lastUpdated,
-            returnedCount: resultFiles.length,
-            success: true
-        };
+        return filterIndexFiles(index.files, options, index.lastUpdated);
 
     } catch (error) {
         console.error('Error reading index:', error);
@@ -757,17 +1628,29 @@ export async function readIndex(context, options = {}) {
             indexLastUpdated: Date.now(),
             returnedCount: 0,
             success: false,
+            error: error?.message || String(error),
+            errorCode: error?.code,
         };
     }
 }
 
 export async function getDirectoryTree(context) {
+    const sqlTree = await sqlIndexQuery.queryDirectoryTree(context);
+    if (sqlTree !== null && sqlTree !== undefined) {
+        return sqlTree;
+    }
+
     const result = await readIndex(context, {
         count: -1,
         includeSubdirFiles: true
     });
 
     if (!result.success || !Array.isArray(result.files)) {
+        if (String(result.errorCode || '').startsWith('HYBRID_')) {
+            const error = new Error(result.error || 'Complete hybrid directory index is unavailable');
+            error.code = result.errorCode;
+            throw error;
+        }
         return [];
     }
 
@@ -836,12 +1719,32 @@ export async function getDirectoryTree(context) {
  * @param {Object} context - 上下文对象
  * @param {Function} progressCallback - 进度回调函数
  */
-export async function rebuildIndex(context, progressCallback = null) {
+export async function rebuildIndex(context, progressCallback = null, options = {}) {
+    context = { ...context, env: withD1QueryBudget(context.env) };
     const { env, waitUntil } = context;
     const db = getDatabase(env);
+    const indexDb = getIndexDb(env);
 
     try {
         console.log('Starting index rebuild...');
+
+        if (indexDb && (await getIndexCoverage(indexDb)).mode === 'hybrid') {
+            throw new Error('Full rebuild is disabled in hybrid mode to keep existing KV data unmigrated');
+        }
+
+        if (indexDb && !options.kvOnly) {
+            const result = await advanceWorkerIndexRebuild(context);
+            progressCallback?.(result.processedCount);
+            return finishWorkerIndexRebuild(context, indexDb, result);
+        }
+        if (indexDb && options.kvOnly) {
+            if (isWorkerIndexRebuildPending(await getWorkerIndexRebuildState(indexDb))) {
+                throw new Error('Finish the dedicated index rebuild before rebuilding the KV fallback');
+            }
+            if (!(await markIndexNotReady(indexDb))) {
+                throw new Error('Failed to pause the dedicated index before rebuilding the KV fallback');
+            }
+        }
         
         let cursor = null;
         let processedCount = 0;
@@ -894,7 +1797,10 @@ export async function rebuildIndex(context, progressCallback = null) {
         }
 
         // 按时间戳倒序排序
-        newIndex.files.sort((a, b) => b.metadata.TimeStamp - a.metadata.TimeStamp);
+        newIndex.files.sort((a, b) =>
+            (b.metadata.TimeStamp || 0) - (a.metadata.TimeStamp || 0) ||
+            a.id.localeCompare(b.id)
+        );
 
         newIndex.totalCount = newIndex.files.length;
 
@@ -909,15 +1815,15 @@ export async function rebuildIndex(context, progressCallback = null) {
         }
 
         // 清除旧的操作记录和多余索引
-        waitUntil(deleteAllOperations(context));
-        waitUntil(clearChunkedIndex(context, true));
-
+        waitUntil?.(clearChunkedIndex(context, true));
 
         console.log(`Index rebuild completed. Processed ${processedCount} files, indexed ${newIndex.totalCount} files.`);
         return {
             success: true,
             processedCount,
-            indexedCount: newIndex.totalCount
+            indexedCount: newIndex.totalCount,
+            pendingDrainDeferred: false,
+            d1QueryBudget: getD1QueryBudget(env)?.snapshot(),
         };
         
     } catch (error) {
@@ -929,13 +1835,111 @@ export async function rebuildIndex(context, progressCallback = null) {
     }
 }
 
+async function finishWorkerIndexRebuild(context, indexDb, result) {
+    if (!result?.success || result.rebuildPending) return result;
+    let pendingDrain;
+    try {
+        pendingDrain = await drainPendingAfterRebuild(context, indexDb);
+    } catch (error) {
+        pendingDrain = { success: false, error: error?.message || String(error) };
+    }
+    if (!pendingDrain.success) {
+        // The replacement and its completed checkpoint are already committed.
+        // Closing it here would strand a complete job in ready=0, where normal
+        // maintenance cannot replay its remaining journals into D1.
+        console.warn('Published index rebuild deferred journal drain:', pendingDrain.error);
+    }
+    const deferred = Boolean(pendingDrain.deferred || !pendingDrain.success || pendingDrain.cleanupFailures);
+    return {
+        ...result,
+        success: true,
+        pendingDrainDeferred: deferred,
+        pendingDrainComplete: !deferred,
+        pendingDrainError: pendingDrain.error,
+        d1QueryBudget: getD1QueryBudget(context.env)?.snapshot(),
+    };
+}
+
 /**
  * 获取索引信息
  * @param {Object} context - 上下文对象
  */
+async function drainPendingAfterRebuild(context, indexDb) {
+    let processed = 0;
+    const cleanupFailures = [];
+
+    for (let round = 0; round < REBUILD_PENDING_DRAIN_MAX_ROUNDS; round++) {
+        const budget = getD1QueryBudget(context.env);
+        if (budget && budget.remaining < 15) {
+            // The complete replacement was already published. Leave its
+            // ready state intact and let later Cron invocations finish the
+            // receipted journals instead of starting an over-budget pass.
+            return { success: true, processed, deferred: true };
+        }
+        const result = await flushPendingOperations(context, {
+            limit: REBUILD_PENDING_DRAIN_LIMIT,
+            includeLegacyOperations: true,
+            legacyLimit: REBUILD_PENDING_DRAIN_LIMIT,
+        });
+        if (isD1QueryBudgetError(result.error) ||
+            (result.skipped && budget?.remaining === 0)) {
+            return { success: true, processed, deferred: true };
+        }
+        if (!result.success || result.skipped) {
+            return {
+                success: false,
+                processed,
+                error: result.error || 'Dedicated index is not ready while draining pending operations',
+            };
+        }
+
+        processed += Number(result.processed) || 0;
+        if (Array.isArray(result.cleanupFailures)) {
+            cleanupFailures.push(...result.cleanupFailures);
+        }
+
+        const hasMore = Number(result.remaining) > 0 || result.legacyHasMore || result.deferredParts;
+        if (!hasMore) {
+            if (cleanupFailures.length > 0) {
+                console.warn(
+                    `Rebuild flush committed D1 rows but left ${cleanupFailures.length} journal cleanup item(s):`,
+                    cleanupFailures,
+                );
+            }
+            return {
+                success: true,
+                processed,
+                cleanupFailures: cleanupFailures.length,
+            };
+        }
+    }
+
+    // A very large burst can exceed this one-time drain allowance. D1 is
+    // internally consistent, and the hourly receipt-backed scan finishes the
+    // remaining journals without rewriting the whole index.
+    return {
+        success: await isIndexReady(indexDb),
+        processed,
+        deferred: true,
+        error: 'Pending index drain exceeded the rebuild bound',
+    };
+}
+
 export async function getIndexInfo(context) {
     try {
-        const index = await getIndex(context);
+        if (typeof sqlIndexQuery.queryIndexInfo === 'function') {
+            const sqlInfo = await sqlIndexQuery.queryIndexInfo(context);
+            if (sqlInfo !== null && sqlInfo !== undefined) {
+                return sqlInfo;
+            }
+        }
+
+        const result = await readIndex(context, { count: -1, includeSubdirFiles: true });
+        const index = {
+            ...result,
+            totalCount: result.totalCount,
+            lastUpdated: result.indexLastUpdated,
+        };
 
         // 检查索引是否成功获取
         if (index.success === false) {
@@ -989,8 +1993,8 @@ export async function getIndexInfo(context) {
 }
 
 /**
- * 获取索引元数据（轻量级，只读取 meta，不读取整个索引）
- * 用于容量检查等场景，避免读取整个索引
+ * 获取完整索引容量元数据。
+ * 完整模式读取小聚合；混合模式合并旧 KV 基线与 D1 聚合，不加载全部新文件行。
  * @param {Object} context - 上下文对象
  * @returns {Object} 索引元数据，包含 totalCount, totalSizeMB, channelStats 等
  */
@@ -999,6 +2003,19 @@ export async function getIndexMeta(context) {
     const db = getDatabase(env);
 
     try {
+        const indexDb = getIndexDb(env);
+        if (indexDb) {
+            const coverage = await getIndexCoverage(indexDb);
+            if (coverage.mode === 'hybrid') {
+                return await queryHybridMeta(context, { getCoverage: async () => coverage });
+            }
+        }
+
+        const sqlMeta = await getSqlIndexMeta(context);
+        if (sqlMeta !== null && sqlMeta !== undefined) {
+            return sqlMeta;
+        }
+
         const metadataStr = await db.get(INDEX_META_KEY);
         if (!metadataStr) {
             return {
@@ -1023,21 +2040,14 @@ export async function getIndexMeta(context) {
             success: false,
             totalCount: 0,
             totalSizeMB: 0,
-            channelStats: {}
+            channelStats: {},
+            error: error?.message || String(error),
+            errorCode: error?.code,
         };
     }
 }
 
 /* ============= 原子操作相关函数 ============= */
-
-/**
- * 生成唯一的操作ID
- */
-function generateOperationId() {
-    const timestamp = Date.now();
-    const random = Math.random().toString(36).substring(2, 9);
-    return `${timestamp}_${random}`;
-}
 
 /**
  * 记录原子操作
@@ -1047,122 +2057,64 @@ function generateOperationId() {
  */
 async function recordOperation(context, type, data) {
     const { env } = context;
-    const db = getDatabase(env);
-
-    const operationId = generateOperationId();
-    const operation = {
-        type,
-        timestamp: Date.now(),
-        data
-    };
-    
-    const operationKey = OPERATION_KEY_PREFIX + operationId;
-    // 写入 TTL：操作日志在合并后会被主动删除，但若合并异常导致残留，
-    // TTL 确保其最终被清理，避免无限累积占用存储
-    await db.put(operationKey, JSON.stringify(operation), {
-        expirationTtl: OPERATION_TTL_SECONDS
-    });
-
-    noPendingOpsUntil = 0;
-
-    return operationId;
-}
-
-/**
- * 获取所有待处理的操作
- * @param {Object} context - 上下文对象
- * @param {string} lastOperationId - 最后处理的操作ID
- */
-async function getAllPendingOperations(context, lastOperationId = null) {
-    const { env } = context;
-    const db = getDatabase(env);
-
-    const operations = [];
-
-    let cursor = null;
-    // 使用模块级常量 MAX_OPERATION_COUNT
-    let isALL = true; // 是否获取了所有操作
-    let operationCount = 0;
-
-    try {
-        // 快速探测：用 limit:1 检查是否有新操作，避免无操作时全量扫描
-        // 操作键按字典序存储，list 返回的是升序；lastOperationId 之前的都是已处理的
-        const probeResponse = await db.list({
-            prefix: OPERATION_KEY_PREFIX,
-            limit: 1
-        });
-
-        // 若没有任何操作记录，直接返回
-        if (!probeResponse.keys || probeResponse.keys.length === 0) {
-            return { operations: [], isAll: true };
+    const operation = createIndexOperation(type, data);
+    const operationParts = splitIndexOperationForD1(operation);
+    const indexDb = getIndexDb(env);
+    let coverage = null;
+    if (indexDb) {
+        try {
+            coverage = await getIndexCoverage(indexDb);
+        } catch (error) {
+            console.warn(`D1 index state unavailable, retaining an operation journal: ${error?.message || error}`);
         }
-
-        // 若唯一一条记录 <= lastOperationId，说明没有新操作
-        if (lastOperationId && probeResponse.keys[0].name <= OPERATION_KEY_PREFIX + lastOperationId) {
-            return { operations: [], isAll: true };
-        }
-
-        // 有新操作，进行完整扫描收集待处理操作的键名（受 MAX_OPERATION_COUNT 限制）
-        const pendingKeys = [];
-        while (true) {
-            const response = await db.list({
-                prefix: OPERATION_KEY_PREFIX,
-                limit: KV_LIST_LIMIT,
-                cursor: cursor
-            });
-
-            for (const item of response.keys) {
-                // 如果指定了lastOperationId，跳过已处理的操作
-                if (lastOperationId && item.name <= OPERATION_KEY_PREFIX + lastOperationId) {
-                    continue;
-                }
-
-                if (pendingKeys.length >= MAX_OPERATION_COUNT) {
-                    isALL = false; // 达到最大操作数量，停止获取
-                    break;
-                }
-
-                pendingKeys.push(item.name);
-            }
-
-            cursor = response.cursor;
-            if (!cursor || pendingKeys.length >= MAX_OPERATION_COUNT) break;
-        }
-
-        // 并行获取操作内容，避免逐个串行等待 KV 读取
-        const operationValues = await Promise.all(pendingKeys.map(async (keyName) => {
-            try {
-                return { keyName, data: await db.get(keyName) };
-            } catch (error) {
-                console.warn(`Failed to read operation ${keyName}:`, error);
-                return { keyName, data: null, failed: true };
-            }
-        }));
-
-        for (const { keyName, data, failed } of operationValues) {
-            if (failed) {
-                isALL = false;
-                continue;
-            }
-            if (!data) continue;
-            try {
-                const operation = JSON.parse(data);
-                operation.id = keyName.substring(OPERATION_KEY_PREFIX.length);
-                operations.push(operation);
-                operationCount++;
-            } catch (error) {
-                isALL = false;
-                console.warn(`Failed to parse operation ${keyName}:`, error);
-            }
-        }
-    } catch (error) {
-        console.error('Error getting pending operations:', error);
     }
-    
-    return {
-        operations,
-        isAll: isALL,
+
+    if (coverage?.ready) {
+        try {
+            for (const part of operationParts) {
+                await applyIndexOperationsWithReceipts(indexDb, [part], { coverage });
+            }
+            if (coverage.mode !== 'hybrid') invalidateIndexMemoryCache(env);
+
+            // Rebuild or migration can flip ready=0 after the first check but
+            // before the DML lands. Persist a recovery journal for that rare
+            // window so a snapshot replacement cannot erase the row.
+            if (await isIndexReady(indexDb)) {
+                return operation.id;
+            }
+            console.warn('Dedicated index paused during mutation; persisting recovery journal');
+        } catch (error) {
+            console.warn(`D1 index operation failed, queueing for retry: ${error?.message || error}`);
+        }
     }
+
+    const pendingResult = await appendPendingOperations(context, operationParts);
+    if (!pendingResult.success) {
+        throw new Error(pendingResult.error || 'Failed to append pending index operation');
+    }
+
+    if (coverage?.mode !== 'hybrid') invalidateIndexMemoryCache(env);
+
+    // Close the inverse migration race: the worker can observe ready=0,
+    // persist its journal, and then the migration publishes ready=1. Apply the
+    // operation immediately instead of waiting for the next legacy scan.
+    if (indexDb) {
+        try {
+            const latestCoverage = await getIndexCoverage(indexDb);
+            if (latestCoverage.ready) {
+                for (const part of operationParts) {
+                    // This operation already has a durable KV journal. Commit
+                    // its receipt with the DML so a later direct delete/move
+                    // cannot be undone when that journal is scanned again.
+                    await applyIndexOperationsWithReceipts(indexDb, [part], { coverage: latestCoverage });
+                }
+            }
+        } catch (error) {
+            console.warn(`Journaled index operation could not be published immediately: ${error?.message || error}`);
+        }
+    }
+
+    return operation.id;
 }
 
 /**
@@ -1341,6 +2293,26 @@ function applyBatchMoveOperation(index, data) {
     return movedCount;
 }
 
+function applyIndexOperationToMemory(index, type, data) {
+    switch (type) {
+        case 'add':
+            return applyAddOperation(index, data);
+        case 'remove':
+            return applyRemoveOperation(index, data);
+        case 'move':
+            return applyMoveOperation(index, data);
+        case 'batch_add':
+            return applyBatchAddOperation(index, data);
+        case 'batch_remove':
+            return applyBatchRemoveOperation(index, data);
+        case 'batch_move':
+            return applyBatchMoveOperation(index, data);
+        default:
+            console.warn(`Unknown pending operation type: ${String(type)}`);
+            return null;
+    }
+}
+
 /**
  * 并发清理指定的原子操作记录
  * @param {Object} context - 上下文对象
@@ -1359,7 +2331,7 @@ async function cleanupOperations(context, operationIds, concurrency = 10) {
         
         // 创建删除任务数组
         const deleteTasks = operationIds.map(operationId => {
-            const operationKey = OPERATION_KEY_PREFIX + operationId;
+            const operationKey = LEGACY_OPERATION_KEY_PREFIX + operationId;
             return async () => {
                 try {
                     await db.delete(operationKey);
@@ -1376,7 +2348,7 @@ async function cleanupOperations(context, operationIds, concurrency = 10) {
 
         console.log(`Successfully cleaned up ${deletedCount} operations, ${errorCount} operations failed.`);
         return {
-            success: true,
+            success: errorCount === 0,
             deletedCount: deletedCount,
             errorCount: errorCount,
         };
@@ -1387,78 +2359,133 @@ async function cleanupOperations(context, operationIds, concurrency = 10) {
 }
 
 /**
- * 删除所有原子操作记录
+ * 删除一页 legacy 原子操作记录。
+ *
+ * Workers 免费额度按 Worker 请求和 KV 删除分别计费，因此这里不再通过
+ * fetch() 递归请求当前 API。每次调用最多删除 OPERATION_CLEANUP_BATCH 个
+ * key；失败或仍有剩余时可以安全地再次调用。immutable journal 的常规消费
+ * 由 Cron 的 flushPendingOperations 完成，此函数只负责显式清理 legacy key。
+ *
  * @param {Object} context - 上下文对象，包含 env 和其他信息
- * @returns {Object} 删除结果 { success, deletedCount, errors?, totalFound? }
+ * @returns {Object} 删除结果 { success, deletedCount, errorCount, scannedCount, hasMore }
  */
 export async function deleteAllOperations(context) {
-    const { request, env } = context;
+    context = { ...context, env: withD1QueryBudget(context.env) };
+    const { env } = context;
     const db = getDatabase(env);
     
     try {
-        console.log('Starting to delete all atomic operations...');
-        
-        // 获取所有原子操作
-        const allOperationIds = [];
-        let cursor = null;
-        let totalFound = 0;
-        
-        // 首先收集所有操作键
-        while (true) {
-            const response = await db.list({
-                prefix: OPERATION_KEY_PREFIX,
-                limit: KV_LIST_LIMIT,
-                cursor: cursor
-            });
-            
-            for (const item of response.keys) {
-                allOperationIds.push(item.name.substring(OPERATION_KEY_PREFIX.length));
-                totalFound++;
+        console.log('Starting a bounded legacy operation cleanup...');
+        const indexDb = getIndexDb(env);
+        const coverage = indexDb ? await getIndexCoverage(indexDb) : null;
+        if (coverage?.mode === 'hybrid') {
+            if (!coverage.ready) {
+                return {
+                    success: false,
+                    deletedCount: 0,
+                    errorCount: 0,
+                    hasMore: true,
+                    reason: 'HYBRID_INDEX_PAUSED',
+                    error: 'Retain operation journals until the hybrid index is ready',
+                };
             }
-            
-            cursor = response.cursor;
+            // Hybrid has no full metadata reconciliation. Never discard an
+            // uncommitted journal: the bounded replay confirms receipts
+            // before cleaning keys, including historical parent/child parts.
+            const result = await flushPendingOperations(context, {
+                limit: OPERATION_CLEANUP_BATCH,
+                includeLegacyOperations: true,
+                legacyLimit: OPERATION_CLEANUP_BATCH,
+            });
+            return {
+                ...result,
+                deletedCount: Math.max(0,
+                    (Number(result.processed) || 0) - (result.cleanupFailures?.length || 0)),
+                errorCount: result.cleanupFailures?.length || 0,
+                hasMore: Boolean(!result.success || result.skipped || Number(result.remaining) > 0 || result.legacyHasMore || result.deferredParts),
+                source: 'hybrid',
+            };
+        }
+        if (indexDb && isWorkerIndexRebuildPending(await getWorkerIndexRebuildState(indexDb))) {
+            throw new Error('Retain operation journals until the dedicated index rebuild completes');
+        }
+        
+        const operationIds = [];
+        let cursor = null;
+        let hasMore = false;
+        
+        // Stop after one bounded page rather than issuing a recursive Worker
+        // request. Deleting while a cursor page is still being read can move
+        // keys out from under that cursor, so collect first and delete after.
+        while (operationIds.length < OPERATION_CLEANUP_BATCH) {
+            const pageLimit = Math.min(
+                KV_LIST_LIMIT,
+                OPERATION_CLEANUP_BATCH - operationIds.length
+            );
+            const response = await db.list({
+                prefix: LEGACY_OPERATION_KEY_PREFIX,
+                limit: pageLimit,
+                ...(cursor ? { cursor } : {})
+            });
+
+            if (!response || !Array.isArray(response.keys)) {
+                throw new Error('Invalid operation journal listing');
+            }
+            for (const item of response.keys.slice(0, pageLimit)) {
+                operationIds.push(
+                    item.name.substring(LEGACY_OPERATION_KEY_PREFIX.length)
+                );
+            }
+
+            cursor = response.cursor || null;
+            if (response.list_complete === false && !cursor) {
+                throw new Error('Incomplete operation journal listing');
+            }
+            hasMore = response.list_complete === false || Boolean(cursor);
             if (!cursor) break;
         }
         
-        if (totalFound === 0) {
+        if (operationIds.length === 0) {
             console.log('No atomic operations found to delete');
             return {
                 success: true,
                 deletedCount: 0,
-                totalFound: 0,
+                errorCount: 0,
+                scannedCount: 0,
+                hasMore: false,
                 message: 'No operations to delete'
             };
         }
         
-        console.log(`Found ${totalFound} atomic operations to delete`);
+        console.log(`Found ${operationIds.length} atomic operations in this cleanup batch`);
 
-        // 限制单次删除的数量
-        const MAX_DELETE_BATCH = 40;
-        const toDeleteOperationIds = allOperationIds.slice(0, MAX_DELETE_BATCH);
-   
-        // 批量删除原子操作
-        const cleanupResult = await cleanupOperations(context, toDeleteOperationIds);
-
-        // 剩余未删除的操作，调用 delete-operations API 进行递归删除
-        if (allOperationIds.length > MAX_DELETE_BATCH || cleanupResult.errorCount > 0) {
-            console.warn(`Too many operations (${allOperationIds.length}), only deleting first ${cleanupResult.deletedCount}. The remaining operations will be deleted in subsequent calls.`);
-            // 复制请求头，用于鉴权
-            const headers = new Headers(request.headers);
-
-            const originUrl = new URL(request.url);
-            const deleteUrl = `${originUrl.protocol}//${originUrl.host}/api/manage/list?action=delete-operations`
-            
-            await fetch(deleteUrl, {
-                method: 'GET',
-                headers: headers
-            });
-
-        } else {
-            console.log(`Delete all operations completed`);
+        const cleanupResult = await cleanupOperations(context, operationIds);
+        const result = {
+            success: cleanupResult?.success === true,
+            deletedCount: Number(cleanupResult?.deletedCount) || 0,
+            errorCount: Number(cleanupResult?.errorCount) || 0,
+            scannedCount: operationIds.length,
+            hasMore,
+        };
+        if (hasMore || result.errorCount > 0) {
+            console.warn(
+                `Legacy operation cleanup is incomplete: ${result.deletedCount} deleted, ` +
+                `${result.errorCount} failed, hasMore=${hasMore}. ` +
+                'Invoke the same action again after checking quota and logs.'
+            );
         }
+        return result;
 
     } catch (error) {
         console.error('Error deleting all operations:', error);
+        return {
+            success: false,
+            deletedCount: 0,
+            errorCount: 1,
+            scannedCount: 0,
+            hasMore: true,
+            error: error?.message || String(error),
+        };
     }
 }
 
@@ -1468,28 +2495,106 @@ export async function deleteAllOperations(context) {
  * 获取索引（内部函数）
  * @param {Object} context - 上下文对象
  */
-async function getIndex(context) {
-    const { waitUntil } = context;
+/**
+ * Read the existing KV snapshot without importing or rewriting it. Hybrid
+ * queries overlay this view with D1 rows; pending operations are applied to a
+ * copy so the cached legacy baseline remains reusable across new uploads.
+ */
+export async function readLegacyIndex(context, options = {}) {
+    const baseline = await getIndex(context);
+    if (!baseline.success) return baseline;
+    const index = { ...baseline, files: baseline.files.slice() };
     try {
-        if (indexMemoryCache.value && indexMemoryCache.expiresAt > Date.now()) {
-            return indexMemoryCache.value;
+        const pending = await readPendingOperations(context, { strict: Boolean(options.strictPending) });
+        const operations = options.hybrid
+            ? await resolveHybridPendingMoves(context, pending)
+            : pending;
+        for (const operation of operations) {
+            applyIndexOperationToMemory(index, operation.type, operation.data);
+            index.lastUpdated = Math.max(Number(index.lastUpdated) || 0, Number(operation.timestamp) || 0);
+        }
+        index.totalCount = index.files.length;
+        index.pendingOperationCount = pending.length;
+    } catch (error) {
+        if (options.strictPending) throw error;
+        console.warn('Failed to overlay pending legacy index operations:', error?.message || error);
+    }
+    return index;
+}
+
+async function resolveHybridPendingMoves(context, operations) {
+    const carriesMetadata = move => move?.metadata && Object.keys(move.metadata).length > 0;
+    const targetIds = [...new Set(operations.flatMap(operation => {
+        const moves = operation.type === 'move'
+            ? [operation.data]
+            : operation.type === 'batch_move'
+                ? operation.data.operations || []
+                : [];
+        return moves.filter(move => !carriesMetadata(move))
+            .map(move => move?.newFileId)
+            .filter(id => typeof id === 'string' && id);
+    }))];
+    if (targetIds.length === 0) return operations;
+
+    const db = getIndexDb(context.env);
+    const statements = [];
+    for (let offset = 0; offset < targetIds.length; offset += 100) {
+        const ids = targetIds.slice(offset, offset + 100);
+        statements.push(db.prepare(`
+            SELECT id FROM file_index
+            WHERE id IN (${ids.map(() => '?').join(',')})
+        `).bind(...ids));
+    }
+    const existingTargets = new Set();
+    for (let offset = 0; offset < statements.length; offset += INDEX_WRITE_BATCH_SIZE) {
+        const results = await db.batch(statements.slice(offset, offset + INDEX_WRITE_BATCH_SIZE));
+        for (const result of results || []) {
+            for (const row of result?.results || []) existingTargets.add(row.id);
+        }
+    }
+
+    // A metadata-free move cannot create a D1 target from a KV-only source.
+    // Keep the historical source visible until replay confirms a target,
+    // matching the write guard without mutating or discarding its journal.
+    const canApply = move => carriesMetadata(move) || existingTargets.has(move?.newFileId);
+    return operations.flatMap(operation => {
+        if (operation.type === 'move') return canApply(operation.data) ? [operation] : [];
+        if (operation.type !== 'batch_move') return [operation];
+        return [{
+            ...operation,
+            data: {
+                ...operation.data,
+                operations: (operation.data.operations || []).filter(canApply),
+            },
+        }];
+    });
+}
+
+async function getIndex(context) {
+    const { env } = context;
+    try {
+        const cached = getIndexMemoryCache(env);
+        if (cached?.value && cached.expiresAt > Date.now()) {
+            return cached.value;
         }
 
         // 首先尝试加载分块索引
         const index = await loadChunkedIndex(context);
         if (index.success) {
-            indexMemoryCache = {
-                value: index,
-                expiresAt: Date.now() + INDEX_MEMORY_CACHE_TTL_MS
-            };
+            setIndexMemoryCache(env, index);
             return index;
-        } else {
-            // 如果加载失败，触发重建索引
-            waitUntil(rebuildIndex(context));
+        }
+
+        // Compatibility fallback: derive a read-only view from file records.
+        // A list/read request must never enqueue a full index rebuild or mutate
+        // KV; an administrator can trigger that explicitly.
+        const databaseView = await loadDatabaseIndex(context);
+        if (databaseView.success) {
+            setIndexMemoryCache(env, databaseView);
+            return databaseView;
         }
     } catch (error) {
-        console.warn('Error reading index, creating new one:', error);
-        waitUntil(rebuildIndex(context));
+        console.warn('Error reading index without mutating storage:', error?.message || error);
     }
     
     // 返回空的索引结构
@@ -1500,6 +2605,59 @@ async function getIndex(context) {
         lastOperationId: null,
         success: false,
     };
+}
+
+async function loadDatabaseIndex(context) {
+    const { env } = context;
+    const db = getDatabase(env);
+    const files = [];
+    let cursor = null;
+
+    try {
+        do {
+            const response = await db.list({
+                limit: KV_LIST_LIMIT,
+                ...(cursor ? { cursor } : {}),
+            });
+            if (!response || !Array.isArray(response.keys)) {
+                throw new Error('Invalid database listing');
+            }
+
+            for (const item of response.keys) {
+                if (item.name.startsWith('manage@') || item.name.startsWith('chunk_')) continue;
+                if (!item.metadata || !item.metadata.TimeStamp) continue;
+                files.push({ id: item.name, metadata: item.metadata });
+            }
+
+            cursor = response.cursor || null;
+            if (response.list_complete !== false) break;
+            if (response.list_complete === false && !cursor) {
+                throw new Error('Incomplete database listing');
+            }
+        } while (cursor);
+
+        files.sort((left, right) =>
+            (right.metadata?.TimeStamp || 0) - (left.metadata?.TimeStamp || 0) ||
+            left.id.localeCompare(right.id)
+        );
+        return {
+            files,
+            lastUpdated: Date.now(),
+            totalCount: files.length,
+            lastOperationId: null,
+            success: true,
+            ephemeral: true,
+        };
+    } catch (error) {
+        console.warn('Database index fallback failed:', error?.message || error);
+        return {
+            files: [],
+            lastUpdated: Date.now(),
+            totalCount: 0,
+            lastOperationId: null,
+            success: false,
+        };
+    }
 }
 
 /**
@@ -1629,19 +2787,63 @@ async function promiseLimit(tasks, concurrency = BATCH_SIZE) {
  * @param {Object} index - 完整的索引对象
  * @returns {Promise<boolean>} 是否保存成功
  */
-async function saveChunkedIndex(context, index) {
+export async function saveChunkedIndex(context, index, options = {}) {
     const { env } = context;
     const db = getDatabase(env);
-    const chunkSize = getIndexChunkSize(env);
+    const stagedKeysWritten = [];
+    let metadataCommitted = false;
     
     try {
         const files = index.files || [];
-        const chunks = [];
-        
-        // 将文件数组分块
-        for (let i = 0; i < files.length; i += chunkSize) {
-            const chunk = files.slice(i, i + chunkSize);
-            chunks.push(chunk);
+        const dirtyFileIds = Array.isArray(options.dirtyFileIds)
+            ? [...new Set(options.dirtyFileIds.filter(Boolean))]
+            : null;
+        const existingMetadataStr = await db.get(INDEX_META_KEY);
+        let existingMetadata = null;
+        try {
+            existingMetadata = existingMetadataStr ? JSON.parse(existingMetadataStr) : null;
+        } catch {
+            existingMetadata = null;
+        }
+
+        let existingVersionedEntries = null;
+        try {
+            existingVersionedEntries = validateVersionedBucketLayout(existingMetadata);
+        } catch (error) {
+            console.warn('Ignoring invalid v3 bucket metadata and rebuilding all buckets:', error.message);
+        }
+
+        // Hash buckets keep incremental merges small. Every changed bucket is
+        // staged under a unique key so a failed write cannot corrupt the
+        // previous metadata snapshot. A same-isolate merge lock removes local
+        // read/modify/write races; KV has no compare-and-swap for the residual
+        // cross-isolate last-writer window.
+        const requireFullWrite = !dirtyFileIds ||
+            existingVersionedEntries === null;
+        const buckets = new Map();
+        for (const file of files) {
+            const bucketId = getIndexBucketId(file.id);
+            if (!buckets.has(bucketId)) buckets.set(bucketId, []);
+            buckets.get(bucketId).push(file);
+        }
+        const bucketIds = [...buckets.keys()].sort((left, right) => left - right);
+        const dirtyBucketIds = requireFullWrite
+            ? bucketIds
+            : [...new Set(dirtyFileIds.map(getIndexBucketId))]
+                .sort((left, right) => left - right);
+        const previousBucketKeys = Object.fromEntries(
+            (existingVersionedEntries || []).map(entry => [String(entry.bucketId), entry.key])
+        );
+        const revision = createIndexRevision();
+        const bucketKeys = {};
+
+        for (const bucketId of bucketIds) {
+            const previousKey = previousBucketKeys[String(bucketId)];
+            bucketKeys[String(bucketId)] = dirtyBucketIds.includes(bucketId) || requireFullWrite
+                ? `${INDEX_BUCKET_KEY_PREFIX}${bucketId}_v${revision}`
+                : typeof previousKey === 'string' && previousKey.startsWith(INDEX_BUCKET_KEY_PREFIX)
+                    ? previousKey
+                    : `${INDEX_BUCKET_KEY_PREFIX}${bucketId}`;
         }
         
         // 计算各渠道容量统计
@@ -1663,42 +2865,62 @@ async function saveChunkedIndex(context, index) {
             }
         }
         
-        // 保存索引元数据（包含容量统计）
+        for (const bucketId of dirtyBucketIds) {
+            if (!buckets.has(bucketId)) continue;
+            const bucketKey = bucketKeys[String(bucketId)];
+            await db.put(
+                bucketKey,
+                JSON.stringify(buckets.get(bucketId))
+            );
+            stagedKeysWritten.push(bucketKey);
+        }
+
+        const now = Date.now();
+        const referencedKeys = new Set(Object.values(bucketKeys));
+        const retiredBucketKeys = getRetiredBucketKeys(existingMetadata);
+        for (const key of getCurrentBucketKeys(existingMetadata)) {
+            if (!referencedKeys.has(key) && !retiredBucketKeys[key]) {
+                retiredBucketKeys[key] = now;
+            }
+        }
+        await cleanupRetiredBucketKeys(db, retiredBucketKeys, referencedKeys, now);
+
+        // Metadata is the commit point. If any staged bucket write fails, the
+        // old metadata still references its complete previous key set.
         const metadata = {
             lastUpdated: index.lastUpdated,
             totalCount: index.totalCount,
             totalSizeMB: Math.round(totalSizeMB * 100) / 100,
             channelStats,
             lastOperationId: index.lastOperationId,
-            chunkCount: chunks.length,
-            chunkSize: chunkSize
+            chunkCount: bucketIds.length,
+            chunkSize: getIndexChunkSize(env),
+            storageVersion: INDEX_STORAGE_VERSION,
+            bucketIds,
+            bucketKeys,
+            retiredBucketKeys: boundRetiredBucketKeys(retiredBucketKeys),
         };
         
         await db.put(INDEX_META_KEY, JSON.stringify(metadata));
-        
-        // 保存各个分块
-        const savePromises = chunks.map((chunk, chunkId) => {
-            const chunkKey = `${INDEX_KEY}_${chunkId}`;
-            return db.put(chunkKey, JSON.stringify(chunk));
-        });
-        
-        await Promise.all(savePromises);
+        metadataCommitted = true;
 
-        indexMemoryCache = {
-            value: {
-                files,
-                lastUpdated: index.lastUpdated,
-                totalCount: index.totalCount,
-                lastOperationId: index.lastOperationId,
-                success: true
-            },
-            expiresAt: Date.now() + INDEX_MEMORY_CACHE_TTL_MS
-        };
-        
-        console.log(`Saved chunked index: ${chunks.length} chunks, ${files.length} total files, ${totalSizeMB.toFixed(2)} MB`);
+        setIndexMemoryCache(env, {
+            files: files.slice(),
+            lastUpdated: index.lastUpdated,
+            totalCount: index.totalCount,
+            lastOperationId: index.lastOperationId,
+            success: true
+        });
+
+        console.log(`Saved chunked index: ${dirtyBucketIds.length}/${bucketIds.length} buckets, ${files.length} total files, ${totalSizeMB.toFixed(2)} MB`);
         return true;
         
     } catch (error) {
+        if (!metadataCommitted) {
+            await Promise.allSettled(stagedKeysWritten.map(key =>
+                db.delete(key)
+            ));
+        }
         console.error('Error saving chunked index:', error);
         return false;
     }
@@ -1709,7 +2931,7 @@ async function saveChunkedIndex(context, index) {
  * @param {Object} context - 上下文对象，包含 env
  * @returns {Promise<Object>} 完整的索引对象
  */
-async function loadChunkedIndex(context) {
+export async function loadChunkedIndex(context) {
     const { env } = context;
     const db = getDatabase(env);
 
@@ -1723,28 +2945,58 @@ async function loadChunkedIndex(context) {
         const metadata = JSON.parse(metadataStr);
         const files = [];
         
-        // 并行加载所有分块
-        const loadPromises = [];
-        for (let chunkId = 0; chunkId < metadata.chunkCount; chunkId++) {
-            const chunkKey = `${INDEX_KEY}_${chunkId}`;
-            loadPromises.push(
-                db.get(chunkKey).then(chunkStr => {
-                    if (chunkStr) {
-                        return JSON.parse(chunkStr);
-                    }
-                    return [];
-                })
-            );
-        }
+        const metadataBucketKeys = getMetadataBucketKeys(metadata);
+        const isVersioned = metadata.storageVersion === INDEX_STORAGE_VERSION &&
+            metadataBucketKeys !== null;
+        const chunkDescriptors = isVersioned
+            ? validateVersionedBucketLayout(metadata)
+            : metadata.storageVersion === 2 && Array.isArray(metadata.bucketIds)
+                ? metadata.bucketIds.map(bucketId => ({
+                    bucketId: null,
+                    key: `${INDEX_BUCKET_KEY_PREFIX}${bucketId}`,
+                }))
+                : Array.from(
+                    { length: Math.max(0, Number(metadata.chunkCount) || 0) },
+                    (_, chunkId) => ({
+                        bucketId: null,
+                        key: `${INDEX_KEY}_${chunkId}`,
+                    })
+                );
+        const loadPromises = chunkDescriptors.map(({ bucketId, key }) =>
+            db.get(key).then(chunkStr => {
+                if (!chunkStr) {
+                    throw new Error(`Index bucket is missing: ${key}`);
+                }
+                const parsed = JSON.parse(chunkStr);
+                if (!Array.isArray(parsed)) {
+                    throw new Error(`Index bucket is not an array: ${key}`);
+                }
+                return { bucketId, chunk: parsed };
+            })
+        );
         
         const chunks = await Promise.all(loadPromises);
         
-        // 合并所有分块
-        chunks.forEach(chunk => {
-            if (Array.isArray(chunk)) {
-                files.push(...chunk);
+        const filesById = new Map();
+        chunks.forEach(({ bucketId, chunk }) => {
+            for (const file of chunk) {
+                if (!file?.id) continue;
+                if (filesById.has(file.id)) {
+                    throw new Error(`Index contains duplicate file id: ${file.id}`);
+                }
+                if (bucketId !== null && getIndexBucketId(file.id) !== bucketId) {
+                    throw new Error(
+                        `Index file ${file.id} is stored in the wrong bucket ${bucketId}`
+                    );
+                }
+                filesById.set(file.id, file);
             }
         });
+        files.push(...filesById.values());
+        files.sort((left, right) =>
+            (right.metadata?.TimeStamp || 0) - (left.metadata?.TimeStamp || 0) ||
+            left.id.localeCompare(right.id)
+        );
         
         const index = {
             files,
@@ -1754,7 +3006,7 @@ async function loadChunkedIndex(context) {
             success: true
         };
         
-        console.log(`Loaded chunked index: ${metadata.chunkCount} chunks, ${files.length} total files`);
+        console.log(`Loaded chunked index: ${chunkDescriptors.length} chunks, ${files.length} total files`);
         return index;
         
     } catch (error) {
@@ -1786,10 +3038,14 @@ export async function clearChunkedIndex(context, onlyNonUsed = false) {
         // 获取元数据
         const metadataStr = await db.get(INDEX_META_KEY);
         let chunkCount = 0;
+        let bucketIds = [];
+        let bucketKeys = [];
         
         if (metadataStr) {
             const metadata = JSON.parse(metadataStr);
             chunkCount = metadata.chunkCount || 0;
+            bucketIds = Array.isArray(metadata.bucketIds) ? metadata.bucketIds : [];
+            bucketKeys = getCurrentBucketKeys(metadata);
 
             if (!onlyNonUsed) {
                 // 删除元数据
@@ -1815,18 +3071,73 @@ export async function clearChunkedIndex(context, onlyNonUsed = false) {
             if (!cursor) break;
         }
 
-        const reservedChunks = [];
+        const reservedChunks = new Set();
         if (onlyNonUsed) {
             // 如果仅清理未使用的分块索引，保留当前在使用的分块
             for (let chunkId = 0; chunkId < chunkCount; chunkId++) {
-                reservedChunks.push(`${INDEX_KEY}_${chunkId}`);
+                reservedChunks.add(`${INDEX_KEY}_${chunkId}`);
+            }
+            for (const bucketId of bucketIds) {
+                reservedChunks.add(`${INDEX_BUCKET_KEY_PREFIX}${bucketId}`);
+            }
+            for (const bucketKey of bucketKeys) {
+                reservedChunks.add(bucketKey);
+            }
+
+            // The first metadata read can become stale while the bounded key
+            // scan runs. Re-read it immediately before deleting bucket data and
+            // protect the committed snapshot plus the deferred-retirement
+            // ledger. A missing or invalid snapshot skips bucket deletion;
+            // legacy chunks can still be cleaned safely.
+            let latestMetadataIsValid = false;
+            try {
+                const latestMetadataStr = await db.get(INDEX_META_KEY);
+                const latestMetadata = latestMetadataStr
+                    ? JSON.parse(latestMetadataStr)
+                    : null;
+                const layout = validateVersionedBucketLayout(latestMetadata);
+                if (!layout) {
+                    throw new Error('Latest index metadata is not a v3 snapshot');
+                }
+
+                for (const bucketKey of getCurrentBucketKeys(latestMetadata)) {
+                    reservedChunks.add(bucketKey);
+                }
+                for (const bucketId of Array.isArray(latestMetadata.bucketIds)
+                    ? latestMetadata.bucketIds
+                    : []) {
+                    reservedChunks.add(`${INDEX_BUCKET_KEY_PREFIX}${bucketId}`);
+                }
+                for (const bucketKey of Object.keys(getRetiredBucketKeys(latestMetadata))) {
+                    reservedChunks.add(bucketKey);
+                }
+                latestMetadataIsValid = true;
+            } catch (error) {
+                console.warn(
+                    'Skipping index bucket cleanup because latest metadata is unavailable:',
+                    error?.message || error,
+                );
+            }
+
+            if (!latestMetadataIsValid) {
+                // Revisioned bucket pointers cannot be removed safely without
+                // a current metadata fence.
+                for (const chunkKey of recordedChunks) {
+                    if (chunkKey.startsWith(INDEX_BUCKET_KEY_PREFIX)) {
+                        reservedChunks.add(chunkKey);
+                    }
+                }
             }
         }
 
         const deletePromises = [];
         for (let chunkKey of recordedChunks) {
-            if (reservedChunks.includes(chunkKey) || !chunkKey.startsWith(INDEX_KEY + '_')) {
-                // 保留的分块和非分块键不删除
+            const isLegacyChunk = chunkKey.startsWith(INDEX_KEY + '_');
+            const isBucketChunk = chunkKey.startsWith(INDEX_BUCKET_KEY_PREFIX);
+            if (chunkKey === 'manage@index@pending' ||
+                reservedChunks.has(chunkKey) ||
+                (!isLegacyChunk && !isBucketChunk)) {
+                // 保留 pending 队列、正在使用的分块和非分块键
                 continue;
             }
 
@@ -1843,10 +3154,7 @@ export async function clearChunkedIndex(context, onlyNonUsed = false) {
 
         await Promise.all(deletePromises);
 
-        indexMemoryCache = {
-            value: null,
-            expiresAt: 0
-        };
+        invalidateIndexMemoryCache(env);
         
         console.log(`Chunked index cleanup completed. Attempted to delete ${chunkCount} chunks.`);
         return true;
@@ -1867,6 +3175,15 @@ export async function getIndexStorageStats(context) {
     const db = getDatabase(env);
 
     try {
+        const sqlStats = await sqlIndexQuery.queryIndexStorageStats(context);
+        if (sqlStats !== null && sqlStats !== undefined) {
+            return sqlStats;
+        }
+        const indexDb = getIndexDb(env);
+        if (indexDb && (await getIndexCoverage(indexDb)).mode === 'hybrid') {
+            throw new Error('Hybrid index storage diagnostics could not read both data sources');
+        }
+
         // 获取元数据
         const metadataStr = await db.get(INDEX_META_KEY);
         if (!metadataStr) {
@@ -1880,9 +3197,24 @@ export async function getIndexStorageStats(context) {
         const metadata = JSON.parse(metadataStr);
         
         // 检查各个分块的存在情况
+        const chunkEntries = Number(metadata.storageVersion) >= INDEX_STORAGE_VERSION
+            ? Object.entries(getMetadataBucketKeys(metadata) || {})
+                .sort(([left], [right]) => Number(left) - Number(right))
+                .map(([bucketId, chunkKey]) => ({ chunkId: bucketId, chunkKey }))
+            : Number(metadata.storageVersion) === 2 && Array.isArray(metadata.bucketIds)
+                ? metadata.bucketIds.map(bucketId => ({
+                    chunkId: bucketId,
+                    chunkKey: `${INDEX_BUCKET_KEY_PREFIX}${bucketId}`,
+                }))
+                : Array.from(
+                    { length: Math.max(0, Number(metadata.chunkCount) || 0) },
+                    (_, chunkId) => ({
+                        chunkId,
+                        chunkKey: `${INDEX_KEY}_${chunkId}`,
+                    })
+                );
         const chunkChecks = [];
-        for (let chunkId = 0; chunkId < metadata.chunkCount; chunkId++) {
-            const chunkKey = `${INDEX_KEY}_${chunkId}`;
+        for (const { chunkId, chunkKey } of chunkEntries) {
             chunkChecks.push(
                 db.get(chunkKey).then(data => ({
                     chunkId,

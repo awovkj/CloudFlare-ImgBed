@@ -54,11 +54,11 @@ test/        自动化测试
 - 应用层不限制上传文件大小、扩展名或 MIME 类型，旧 `UPLOAD_MAX_*` / `UPLOAD_ALLOWED_*` 配置不再生效。Cloudflare 与存储通道自身的限制仍适用；分片的 `fileSize` / `chunkSize` 用于完整性校验，不是文件大小配额。部署后强制刷新旧浏览器缓存。
 - 配置示例见 `.dev.vars.example`。生产必须设置强管理员凭据；`FETCH_ALLOWED_HOSTS` 为空时 URL 抓取代理关闭。精确 CORS 白名单不代替鉴权。
 
-完整审计、修复原理、配置迁移、Git 历史检查、验证结果与后续优化方案见 [审计报告](docs/audit-upgrade-2026-10.md)。默认 Office 本地预览限制为 15 MiB，Excel 展示最多 300 行 / 50 列；复杂排版与图表可能降级。
+完整审计、修复原理、配置迁移、Git 历史检查与验证结果见 [审计报告](docs/audit-upgrade-2026-10.md)。免费额度架构与边界见 [优化方案](docs/OPTIMIZATION-FREE-TIER-2026-11.md)，代码落地、迁移和自动化证据见 [实施与验证记录](docs/FREE-TIER-IMPLEMENTATION-2026-11.md)。默认 Office 本地预览限制为 15 MiB，Excel 展示最多 300 行 / 50 列；复杂排版与图表可能降级。
 
 上述解析保护不限制文件上传。远程 URL 导入代理仍保留 25 MiB / 10 秒保护；External 重定向渠道的文档目前需使用新窗口打开，不能直接在应用内 fetch 预览。DOCX 最终 DOM 渲染的超时提示也不是可抢占 CPU 的硬限。
 
-当前 506 项测试、增量类型检查和 Worker 部署预检通过。HF 提交 / 完成分片的控制 JSON 预算为 2 MiB，初始化为 64 KiB；这些预算不是上传文件配额。未部署生产，也未改写 Git 历史。
+完整测试、增量类型检查和 Worker 部署预检均通过。HF 提交 / 完成分片的控制 JSON 预算为 2 MiB，初始化为 64 KiB；这些预算不是上传文件配额。未部署生产，也未改写 Git 历史。
 
 冗余清理尚未执行，以下删除项等待确认；编译哈希文件和部署补丁脚本都有真实运行引用，不能直接删除。
 
@@ -79,6 +79,106 @@ test/        自动化测试
 | `.github/workflows/sync.yml` | 确认后禁用或改为人工 PR 同步，避免定时同步与定制代码冲突 |
 
 当前没有误跟踪的构建 / 常见密钥文件，因此无需 `git rm --cached`。未删除项目文件、改写 Git 历史或部署线上；上线应清理旧边缘缓存，受限文件避免绕过 Worker 的 Cache Everything 规则。
+
+## 免费额度索引与冷存储部署
+
+可以保留旧数据，后续上传使用更优的 D1 索引。推荐使用**混合模式**：原 KV 索引
+和文件留在原处，新上传写入独立 `img_index`，列表、筛选、目录和容量统计合并两部分。
+主元数据默认继续使用 `img_url` KV，原可选主 `img_d1` 模式仍兼容；文件正文沿用
+原来的 R2、Telegram、S3 等渠道。详细边界见 [不迁移部署说明](docs/HYBRID-INDEX-2026-11.md)。
+
+1. 创建独立空索引库，例如 `npx wrangler d1 create cfbed-index --location=apac`。
+   将实际 `database_id` 填入 `wrangler.toml` 的 `img_index` 配置，并继续绑定原来的
+   `img_url` namespace 和 `img_r2` bucket，填写原 namespace ID 和 bucket 名；
+   原主 `img_d1` 绑定同样保留。`keep_vars` 保留明文变量，不代替资源绑定配置。
+2. 初始化主 schema，此时仍为 `full / ready=0`：
+
+   ```powershell
+   npx wrangler d1 execute cfbed-index --remote --file=./database/index.sql
+   ```
+
+3. **先部署支持混合读取的新 Worker**。KV 查询仍可用，新的索引写入有 journal：
+
+   ```powershell
+   npm run worker:deploy
+   ```
+
+4. 确认新 Worker 生效后，最后对空库启用混合模式，整个过程不导入旧 KV 数据：
+
+   ```powershell
+   npx wrangler d1 execute cfbed-index --remote --file=./database/index-hybrid.sql
+   ```
+
+5. 检查状态，预期 `ready=1 / schema_version=2 / enabled=1`，再查看旧文件和一次新上传：
+
+   ```powershell
+   npx wrangler d1 execute cfbed-index --remote --command="SELECT s.ready, s.schema_version, h.enabled, h.activated_at FROM index_state s LEFT JOIN index_hybrid_state h ON h.id = s.id WHERE s.id = 'file_index';"
+   ```
+
+启用 SQL 首次只接受 `enabled=0 / ready=0` 的新建空索引；已启用且 `ready=1` 的
+混合库可以幂等执行，继续检查 schema、迁移和重建状态，暂停库不会自动重新发布。
+SQL 不会查询 KV。必须按“主 schema → 新 Worker → 混合启用 SQL”的顺序执行。
+旧 Worker 看到 ready 的空 D1 可能漏显示旧文件。本次修改没有执行这些远端命令。
+
+旧文件被改名、移动或修改标签时，只为对应文件写 D1 覆盖。删除和移动的源 ID
+保留持久 tombstone，避免旧 KV 快照复活。D1 或旧侧读取失败时，不把仅含旧数据
+的清单当作完整成功。启用后需保留索引绑定和支持混合模式的代码。
+
+`*/10 * * * *` 触发器每天计划执行 144 次，Cloudflare 使用 UTC。每次处理有界
+pending，整点扫描历史 journal，每小时 `:10` 在索引维护之后执行可选冷归档。
+混合模式跳过 KV → D1 全量 metadata 对账，不会随着 Cron 运行逐页导入旧文件。
+索引写入与 receipt 在事务内检查 ready、schema 和模式；历史超大日志按父子凭据
+确定性拆批，每轮最多 5 个写 batch。
+
+| 管理入口 | 混合模式行为 |
+| --- | --- |
+| `action=merge-operations` / `action=delete-operations` | 补写或清理已确认的操作日志，保留未提交的 journal |
+| `action=rebuild-status` | 查看持久模式及重建状态 |
+| `POST /api/manage/quota` | 重算两侧容量，不启动旧数据全量重建 |
+| `action=rebuild` / `action=rebuild-kv` | 返回 409，禁止全量扫描、导入或重写旧基线 |
+| `scripts/migrate-index-to-d1.mjs` | 拒绝对混合库执行完整导入 |
+
+若另行选择**完整 D1 模式**，应在独立库上按 [实施记录](docs/FREE-TIER-IMPLEMENTATION-2026-11.md#6-初始化迁移暂停与回滚)
+执行有界 CLI 导入，省略混合启用 SQL。完整模式保留 SQL 专用随机/媒体查询、整点
+双向对账和可续跑管理重建。5 万文件初次导入基础估算约 350,515 行写，默认每轮
+最多 10,000 个文件，需跨免费额度日安排；该文件上限不是账号每日预算保护。
+本次按用户要求保留旧数据，不执行完整迁移。
+
+管理列表默认 50 行、最大 200 行，超过时带 `countLimited=true`；`count=-1`
+只有同时传 `sum=true` 才表示总数查询。每页仍需补读主 metadata 以保留渠道字段。
+混合模式的新 D1 侧普通页面只取候选范围，旧侧仍有全基线读取、筛选和内存成本。
+随机、媒体、目录树、索引信息和标签兼容回退可能读取完整合并清单；不迁移不能
+同时消除旧数据的大索引 CPU 压力。
+
+目录管理和 WebDAV 已补分页枚举，大目录 MOVE、浏览、递归删除和聊天完整历史
+仍有线性 IO 和响应成本。聊天清空先排空旧 journal，再读取合并历史；索引不完整
+时保留数据。主 metadata 原生 KV 每批最多 100 个 key，按每个 key 计费；主 D1
+使用 native batch，并按 key 保留批量删除的真实提交结果。
+
+聊天清空、重建和 Cron 等维护流程在单次调用中让 `img_index` / `img_d1` 共用
+最多 45 次 D1 API 查询，给免费平台的
+50 次限制留出余量；每条 SQL 最多 100 个绑定值，项目每个 batch 最多 100 条
+statement。批量调用减少内部请求次数，D1 行读写及聚合触发器仍另外核算。
+
+匿名完整正文和独立 metadata 可进入缓存。正文默认上限 20 MiB、硬顶 32 MiB；
+分片、Range、validator、临时链接及不适合共享的请求沿用原读取路径。缓存命中
+通常省 KV/R2/Telegram 源读，`/file/*` 仍进入 Worker 并计请求。配置、索引和
+公开列表固定 TTL 为 60 秒，文件变更会清理相关缓存。
+
+冷归档默认关闭，需配置 Telegram 渠道并设置 `ARCHIVE_COLD_FILES=true`。
+默认 `ARCHIVE_DELETE_R2=false` 保留 R2 恢复副本，不释放容量。候选为“90 天或
+更旧 OR 至少 20 MiB”，按 16 MiB 分片、D1 检查点续传和验证；超过默认 2 GiB
+不归档。每轮默认最多 32 MiB / 32 个文件，另受共享 D1 余额及最多 40 次 Telegram
+发送、重试和验证请求限制。
+
+混合模式只归档 D1 覆盖的新文件或被修改的旧文件，R2 容量报告为 partial；不能
+据此判断整个桶的容量，不启用仅因超过目标而选择年轻文件的分支。R2 免费存储
+按账号月度平均 10 GB-month 核算，8 GiB 只是完整模式的归档目标。Telegram
+分片读取仍经 Worker 代理，不进入普通正文缓存，也没有无限可靠存储承诺。
+
+完整本地验证见 [实施记录](docs/FREE-TIER-IMPLEMENTATION-2026-11.md#7-本地验证证据)。
+50,000 文件 CPU、上传/列表 P50 和 24 小时免费额度仍需线上验收；当前在线索引
+写放大也未达到原“500 上传 D1 行写 < 3,000”目标，不能把功能落地当作数值达标。
 
 ## License
 

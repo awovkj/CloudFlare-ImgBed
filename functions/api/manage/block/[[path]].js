@@ -1,5 +1,6 @@
 import { purgeCFCache, purgeRandomFileListCache, purgePublicFileListCache } from "../../../utils/purgeCache.js";
 import { addFileToIndex } from "../../../utils/indexManager.js";
+import { requireIndexMutation } from "../../../utils/indexMutation.js";
 import { getDatabase } from "../../../utils/databaseAdapter.js";
 import { cleanPersistedMetadata } from "../../../utils/metadata/metadataSecurity.js";
 
@@ -9,7 +10,6 @@ export async function onRequest(context) {
       request, // same as existing Worker API
       env, // same as existing Worker API
       params, // if filename includes [id] or [[path]]
-      waitUntil, // same as ctx.waitUntil in existing Worker API
     } = context;
 
     // 组装 CDN URL
@@ -42,7 +42,10 @@ export async function onRequest(context) {
     await purgePublicFileListCache(url.origin, normalizedFolder);
 
     // 更新索引
-    waitUntil(addFileToIndex(context, params.path, metadata));
+    await requireIndexMutation(
+      addFileToIndex(context, params.path, metadata),
+      `blocking ${params.path}`
+    );
 
     return new Response(info);
 }

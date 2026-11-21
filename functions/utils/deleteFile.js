@@ -4,6 +4,7 @@ import { getDatabase } from './databaseAdapter.js';
 import { DiscordAPI } from './discordAPI.js';
 import { HuggingFaceAPI } from './huggingfaceAPI.js';
 import { WebDAVAPI } from './storage/webdavAPI.js';
+import { deleteArchivedSource } from './archiveColdFiles.js';
 import {
     resolveDiscordCredentials,
     resolveHuggingFaceCredentials,
@@ -14,10 +15,38 @@ import {
 const MAX_DISCORD_CHUNKS = 10000;
 const MAX_DISCORD_MANIFEST_LENGTH = 4 * 1024 * 1024;
 
-// A false result leaves metadata intact; callers must remove index entries only on true.
-export async function deleteStoredFile(env, fileId, cdnUrl, url) {
+/**
+ * Delete one stored file while keeping the metadata key until its index
+ * removal has a durable D1 commit or recovery journal.
+ *
+ * Callers in request paths must provide `beforeMetadataDelete` so a failed
+ * index mutation leaves the metadata available for a safe retry.
+ */
+export async function deleteStoredFile(env, fileId, cdnUrl, url, options = {}) {
+    const prepared = await prepareStoredFileDeletion(env, fileId);
+    if (!prepared.success) return false;
+
+    if (typeof options.beforeMetadataDelete === 'function') {
+        try {
+            const result = await options.beforeMetadataDelete(fileId);
+            if (result === false || result?.success === false) return false;
+        } catch (error) {
+            console.error(`Index removal failed for ${fileId}; keeping metadata for retry:`, error);
+            return false;
+        }
+    }
+
+    if (!prepared.metadataPresent) return true;
+    return finalizeStoredFileDeletion(env, fileId, cdnUrl, url);
+}
+
+/**
+ * Complete the remote half of a deletion. Metadata remains present so a batch
+ * caller can persist one batch index removal before finalizing every key.
+ */
+export async function prepareStoredFileDeletion(env, fileId) {
     if (typeof fileId !== 'string' || !fileId || fileId.startsWith('manage@') || /^chunk_.+_\d+$/.test(fileId)) {
-        return false;
+        return { success: false, metadataPresent: false };
     }
     try {
         const db = getDatabase(env);
@@ -25,16 +54,38 @@ export async function deleteStoredFile(env, fileId, cdnUrl, url) {
 
         // KV returns an object containing nulls for a missing key, not just null.
         if (!img || (img.value === null && img.metadata == null)) {
-            return true;
+            // A previous deletion may have removed metadata before a retained
+            // R2 source was cleaned. The archive ledger remains the recovery
+            // pointer, so retry that cleanup instead of declaring success and
+            // leaking the object permanently.
+            const cleanup = await deleteArchivedSource(env, fileId);
+            if (cleanup.success === false) {
+                console.error(`Retained R2 cleanup failed for ${fileId}; cleanup remains retryable`);
+                return { success: false, metadataPresent: false };
+            }
+            return { success: true, metadataPresent: false };
         }
 
         if (!await deleteRemoteFile(db, env, fileId, img)) {
             console.error(`Remote delete failed for ${fileId}; keeping metadata for retry`);
-            return false;
+            return { success: false, metadataPresent: true };
         }
 
-        await db.delete(fileId);
+        return { success: true, metadataPresent: true };
+    } catch (error) {
+        console.error(`Preparing deletion failed for ${fileId}; keeping metadata for retry:`, error);
+        return { success: false, metadataPresent: true };
+    }
+}
 
+/**
+ * Commit the metadata half only after the remote object and index removal have
+ * succeeded. Cache failures are logged because they cannot undo the deletion.
+ */
+export async function finalizeStoredFileDeletion(env, fileId, cdnUrl, url) {
+    try {
+        const db = getDatabase(env);
+        await db.delete(fileId);
         // Cache outages cannot undo the committed delete or suppress its index update.
         const normalizedFolder = fileId.split('/').slice(0, -1).join('/');
         const invalidations = await Promise.allSettled([
@@ -49,8 +100,8 @@ export async function deleteStoredFile(env, fileId, cdnUrl, url) {
         }
 
         return true;
-    } catch (e) {
-        console.error('Delete file failed:', e);
+    } catch (error) {
+        console.error(`Finalizing deletion failed for ${fileId}; metadata remains retryable:`, error);
         return false;
     }
 }
@@ -59,6 +110,10 @@ async function deleteRemoteFile(db, env, fileId, img) {
     switch (img.metadata?.Channel) {
         case 'CloudflareR2':
             await env.img_r2.delete(fileId);
+            if (env.img_index && typeof env.img_index.prepare === 'function') {
+                const cleanup = await deleteArchivedSource(env, fileId);
+                if (cleanup.success === false) return false;
+            }
             return true;
         case 'S3':
             return deleteS3File(db, env, img.metadata);
@@ -68,8 +123,17 @@ async function deleteRemoteFile(db, env, fileId, img) {
             return deleteHuggingFaceFile(db, env, img.metadata);
         case 'WebDAV':
             return deleteWebDAVFile(db, env, img.metadata);
-        case 'Telegram':
         case 'TelegramNew':
+            // Telegram Bot API exposes no supported file deletion. An archived
+            // TelegramNew record can still have an R2 rollback source retained
+            // by the default archive policy; remove that source before KV
+            // metadata is deleted so a failure remains retryable.
+            if (env.img_index && typeof env.img_index.prepare === 'function') {
+                const cleanup = await deleteArchivedSource(env, fileId);
+                if (cleanup.success === false) return false;
+            }
+            return true;
+        case 'Telegram':
         case 'External':
         case undefined:
         case null:

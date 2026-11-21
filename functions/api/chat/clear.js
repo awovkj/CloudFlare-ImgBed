@@ -16,7 +16,9 @@ export async function onRequest(context) {
         success: result.failedIds.length === 0,
         deletedIds: result.deletedIds,
         failedIds: result.failedIds,
+        retainedIds: result.retainedIds,
         deletedCount: result.deletedIds.length,
         failedCount: result.failedIds.length,
+        retainedCount: result.retainedIds.length,
     });
 }

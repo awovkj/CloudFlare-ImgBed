@@ -109,7 +109,7 @@ let _domainRegexCache = null;
 let _domainRegexCacheKey = null;
 
 export const FILE_CACHE_CONTROL = {
-    PUBLIC: 'public, max-age=300, s-maxage=3600',
+    PUBLIC: 'public, max-age=86400, s-maxage=604800',
     PRIVATE: 'private, max-age=300',
     NO_STORE: 'private, no-store, max-age=0',
 };

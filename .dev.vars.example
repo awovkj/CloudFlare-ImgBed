@@ -16,3 +16,29 @@ EXTERNAL_ALLOWED_HOSTS=
 UPLOAD_ALLOW_LEGACY_CHUNKS=false
 # Optional migration compatibility for old clients without exact size declarations.
 # New clients send fileSize/chunkSize for integrity checks, not to impose a quota.
+
+# Anonymous complete file GETs use Cache API; metadata expires after 60 seconds.
+# Body caching defaults to 20 MiB, with a hard implementation ceiling of 32 MiB.
+# Chunked files, Range/conditional requests and temporary links use normal reads.
+DISABLE_FILE_CACHE=false
+FILE_CACHE_MAX_BYTES=20971520
+
+# Optional R2 -> Telegram cold tier. The ten-minute Cron entry is configured
+# in wrangler.toml and runs the archive at minute 10 of every UTC hour.
+# ARCHIVE_COLD_FILES=true enables the hourly job.
+# ARCHIVE_DELETE_R2=true is required to reclaim physical R2 capacity; the
+# default false keeps the R2 object as a recovery copy.
+# Index maintenance runs first and shares a 45-query D1 invocation budget
+# with archive work. Telegram send/retry/verification is capped at 40 calls;
+# byte/file limits below are ceilings, and unfinished work resumes next Cron.
+ARCHIVE_COLD_FILES=false
+ARCHIVE_DELETE_R2=false
+ARCHIVE_R2_TARGET_GB=8
+ARCHIVE_FILE_AGE_DAYS=90
+ARCHIVE_COLD_FILE_MB=20
+ARCHIVE_MAX_FILE_MB=2048
+ARCHIVE_MAX_RUN_MB=32
+ARCHIVE_MAX_FILES=32
+ARCHIVE_TELEGRAM_CHANNEL=
+ARCHIVE_TELEGRAM_MIN_INTERVAL_MS=1100
+ARCHIVE_TELEGRAM_MAX_ATTEMPTS=2

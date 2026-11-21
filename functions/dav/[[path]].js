@@ -450,19 +450,14 @@ async function handleMove(request, env, context) {
         }
 
         if (isFolder) {
-            // 递归列出目录下的所有文件并重命名
-            const listUrl = new URL(`/api/manage/list`, request.url);
-            listUrl.searchParams.set('dir', lookupSource);
-            listUrl.searchParams.set('count', -1);
-            listUrl.searchParams.set('recursive', 'true');
-            
-            const listResponse = await fetch(listUrl.toString(), { headers: await getApiHeaders(env) });
-            if (!listResponse.ok) {
-                return new Response('Failed to list source folder contents', { status: 500 });
-            }
-            const listData = await listResponse.json();
-
-            const filesToMove = listData.files || [];
+            // Collect the complete source tree before changing any offsets. The
+            // management API caps count at 200, so count=-1 only returns one page.
+            const { files: filesToMove } = await fetchManagementListPages(
+                lookupSource,
+                env,
+                request,
+                { recursive: true },
+            );
             for (const file of filesToMove) {
                 const relativePath = file.name.substring(lookupSource.length);
                 const newFileId = lookupDest + relativePath;
@@ -511,31 +506,70 @@ async function handleMove(request, env, context) {
 
 // --- API DATA FETCHING ---
 
-async function fetchDirectoryContents(dir, env, request) {
-    let allFiles = [];
-    let allDirectories = [];
-    const count = -1; // Fetch all items
+export const WEBDAV_LIST_PAGE_SIZE = 200;
 
-    const listUrl = new URL(`/api/manage/list`, request.url);
-    listUrl.searchParams.set('dir', dir);
-    listUrl.searchParams.set('count', count);
+export async function fetchManagementListPages(dir, env, request, options = {}) {
+    const allFiles = new Map();
+    const allDirectories = new Set();
+    const dependencies = options.dependencies || {};
+    const getHeaders = dependencies.getHeaders || getApiHeaders;
+    const fetchList = dependencies.fetch || fetch;
+    const headers = await getHeaders(env);
+    let start = 0;
 
-    const response = await fetch(listUrl.toString(), { headers: await getApiHeaders(env) });
-    if (!response.ok) {
-        const errorText = await response.text();
-        throw new Error(`API fetch error: Status ${response.status} - ${errorText}`);
+    while (true) {
+        const filesBeforePage = allFiles.size;
+        const listUrl = new URL(`/api/manage/list`, request.url);
+        listUrl.searchParams.set('dir', dir);
+        listUrl.searchParams.set('count', String(WEBDAV_LIST_PAGE_SIZE));
+        listUrl.searchParams.set('start', String(start));
+        if (options.recursive === true) {
+            listUrl.searchParams.set('recursive', 'true');
+        }
+
+        const response = await fetchList(listUrl.toString(), { headers });
+        if (!response.ok) {
+            const errorText = await response.text();
+            throw new Error(`API fetch error: Status ${response.status} - ${errorText}`);
+        }
+
+        const result = await response.json();
+        if (result.error) {
+            throw new Error(`API error: ${result.error} - ${result.message}`);
+        }
+
+        const pageFiles = Array.isArray(result.files) ? result.files : [];
+        for (const file of pageFiles) {
+            if (!file || typeof file.name !== 'string' || !file.name) continue;
+            allFiles.set(file.name, file);
+        }
+        for (const directory of Array.isArray(result.directories) ? result.directories : []) {
+            if (typeof directory === 'string' && directory) allDirectories.add(directory);
+        }
+
+        if (pageFiles.length < WEBDAV_LIST_PAGE_SIZE) break;
+        const totalCount = Number(result.totalCount);
+        if (Number.isFinite(totalCount) && totalCount >= 0 &&
+            start + pageFiles.length >= totalCount) {
+            break;
+        }
+        if (allFiles.size === filesBeforePage) {
+            throw new Error(
+                `API pagination made no progress at start ${start}: ` +
+                `a full page contained no new files`,
+            );
+        }
+        start += pageFiles.length;
     }
-    
-    const result = await response.json();
-    if (result.error) {
-        throw new Error(`API error: ${result.error} - ${result.message}`);
-    }
 
-    if (result.files && result.files.length > 0) allFiles = allFiles.concat(result.files);
-    if (result.directories && result.directories.length > 0) allDirectories = allDirectories.concat(result.directories);
+    return {
+        files: [...allFiles.values()],
+        directories: [...allDirectories],
+    };
+}
 
-
-    return { files: allFiles, directories: [...new Set(allDirectories)] };
+export async function fetchDirectoryContents(dir, env, request, dependencies = {}) {
+    return fetchManagementListPages(dir, env, request, { dependencies });
 }
 
 // --- HTML and XML GENERATION ---

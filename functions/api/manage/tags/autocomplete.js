@@ -1,5 +1,39 @@
 import { readIndex } from "../../../utils/indexManager.js";
 import { filterTagsByPrefix } from "../../../utils/tagHelpers.js";
+import { queryTagSuggestions } from "../../../utils/indexQuery.js";
+
+export function buildFallbackTagResponse(result, prefix, limit) {
+    const files = Array.isArray(result?.files) ? result.files : [];
+    const allTags = new Set();
+    for (const file of files) {
+        if (file.metadata && Array.isArray(file.metadata.Tags)) {
+            file.metadata.Tags.forEach(tag => {
+                if (tag && typeof tag === 'string') {
+                    allTags.add(tag.toLowerCase().trim());
+                }
+            });
+        }
+    }
+
+    const tagsArray = Array.from(allTags).sort();
+    const filteredTags = prefix
+        ? filterTagsByPrefix(tagsArray, prefix, limit)
+        : tagsArray.slice(0, limit);
+    const declaredTotal = Number(result?.totalCount);
+    const sampleComplete = Number.isFinite(declaredTotal)
+        ? files.length >= declaredTotal
+        : files.length < 1000;
+
+    return {
+        success: true,
+        prefix,
+        tags: filteredTags,
+        total: filteredTags.length,
+        hasMore: !sampleComplete || tagsArray.length > filteredTags.length,
+        sampled: !sampleComplete,
+        complete: sampleComplete,
+    };
+}
 
 /**
  * Tag Autocomplete API
@@ -39,7 +73,24 @@ export async function onRequest(context) {
             });
         }
 
-        // Read from index (only first 1000 files)
+        const sqlResult = await queryTagSuggestions(context, { prefix, limit });
+        if (sqlResult) {
+            return new Response(JSON.stringify({
+                success: true,
+                prefix,
+                tags: sqlResult.tags,
+                total: sqlResult.total,
+                hasMore: sqlResult.hasMore
+            }), {
+                status: 200,
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Cache-Control': 'private, max-age=60'
+                }
+            });
+        }
+
+        // KV fallback. Its existing contract samples at most 1000 rows.
         const result = await readIndex(context, {
             start: 0,
             count: 1000,
@@ -56,33 +107,8 @@ export async function onRequest(context) {
             });
         }
 
-        // Extract unique tags from files
-        const allTags = new Set();
-        for (const file of result.files) {
-            if (file.metadata && Array.isArray(file.metadata.Tags)) {
-                file.metadata.Tags.forEach(tag => {
-                    if (tag && typeof tag === 'string') {
-                        allTags.add(tag.toLowerCase().trim());
-                    }
-                });
-            }
-        }
-
-        // Convert to array and sort
-        const tagsArray = Array.from(allTags).sort();
-
-        // Filter by prefix
-        const filteredTags = prefix
-            ? filterTagsByPrefix(tagsArray, prefix, limit)
-            : tagsArray.slice(0, limit);
-
-        return new Response(JSON.stringify({
-            success: true,
-            prefix: prefix,
-            tags: filteredTags,
-            total: filteredTags.length,
-            hasMore: tagsArray.length > filteredTags.length
-        }), {
+        const fallback = buildFallbackTagResponse(result, prefix, limit);
+        return new Response(JSON.stringify(fallback), {
             status: 200,
             headers: {
                 'Content-Type': 'application/json',

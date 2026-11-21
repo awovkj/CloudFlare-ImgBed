@@ -1,24 +1,6 @@
 import { getDatabase } from '../../../utils/databaseAdapter.js';
 import { normalizeWebDAVHeaders } from '../../../utils/storage/webdavAPI.js';
-
-// 上传配置 KV 读取的短 TTL 缓存：getUploadConfig 在单个请求内可能被调用多次
-// （渠道凭据解析、配置加载等），只缓存原始 KV 字符串，配置对象每次重建，
-// 避免调用方（如 fetchUploadConfig 的渠道过滤）修改共享对象造成串扰
-const UPLOAD_SETTINGS_CACHE_TTL_MS = 5000;
-const uploadSettingsCache = new WeakMap();
-
-async function getUploadSettingsStr(db) {
-    const cached = uploadSettingsCache.get(db);
-    if (cached?.expiresAt > Date.now()) {
-        return cached.value;
-    }
-    const settingsStr = await db.get('manage@sysConfig@upload');
-    uploadSettingsCache.set(db, {
-        value: settingsStr,
-        expiresAt: Date.now() + UPLOAD_SETTINGS_CACHE_TTL_MS
-    });
-    return settingsStr;
-}
+import { readCachedSetting, invalidateDatabaseSetting } from '../../../utils/settingsCache.js';
 
 export async function onRequest(context) {
     // 上传设置相关，GET方法读取设置，POST方法保存设置
@@ -51,7 +33,7 @@ export async function onRequest(context) {
 
         // 写入数据库
         await db.put('manage@sysConfig@upload', JSON.stringify(settings))
-        uploadSettingsCache.delete(db)
+        invalidateDatabaseSetting(db, 'manage@sysConfig@upload')
 
         return new Response(JSON.stringify(settings), {
             headers: {
@@ -64,8 +46,8 @@ export async function onRequest(context) {
 
 export async function getUploadConfig(db, env) {
     const settings = {}
-    // 读取数据库中的设置（短 TTL 缓存，见 getUploadSettingsStr）
-    const settingsStr = await getUploadSettingsStr(db)
+    // 仅缓存原始设置字符串，配置对象每次按当前 env 重建。
+    const settingsStr = await readCachedSetting(db, 'manage@sysConfig@upload')
     const settingsKV = settingsStr ? JSON.parse(settingsStr) : {}
 
     // =====================读取tg渠道配置=====================

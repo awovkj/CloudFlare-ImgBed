@@ -1,6 +1,8 @@
 import { fetchOthersConfig } from "../utils/sysConfig.js";
 import { readIndex } from "../utils/indexManager.js";
+import { queryRandomIndexCandidate } from "../utils/indexQuery.js";
 import { detectDevice, resolveOrientation, addClientHintsHeaders } from "./adaptive.js";
+import { buildListCacheKey, readListCache, writeListCache } from "../utils/listCache.js";
 
 const corsHeaders = {
     'Access-Control-Allow-Origin': '*',
@@ -8,9 +10,6 @@ const corsHeaders = {
     'Access-Control-Allow-Headers': 'Content-Type',
     'Access-Control-Max-Age': '86400',
 };
-
-let othersConfig = {};
-let allowRandom = false;
 
 export async function onRequest(context) {
     // Contents of context object
@@ -29,9 +28,9 @@ export async function onRequest(context) {
     }
 
     // 读取其他设置
-    othersConfig = await fetchOthersConfig(env);
-    allowRandom = othersConfig.randomImageAPI.enabled;
-    const allowedDir = othersConfig.randomImageAPI.allowedDir;
+    const othersConfig = await fetchOthersConfig(env);
+    const allowRandom = othersConfig.randomImageAPI?.enabled === true;
+    const allowedDir = othersConfig.randomImageAPI?.allowedDir || '';
 
     // 检查是否启用了随机图功能
     if (allowRandom != true) {
@@ -81,23 +80,30 @@ export async function onRequest(context) {
         return new Response(JSON.stringify({ error: "Directory not allowed" }), { status: 403, headers: corsHeaders });
     }
 
-    let allRecords = await getRandomFileList(context, requestUrl, dir, fileType, orientation);
+    let randomResult = await getRandomFile(context, requestUrl, dir, fileType, orientation);
 
     // 自动方向模式下若该方向无匹配，回退为不限方向重新查询（而非复用同一个已过滤的空数组）
-    if (isAutoMode && orientation && allRecords.length === 0) {
-        allRecords = await getRandomFileList(context, requestUrl, dir, fileType, '');
+    if (isAutoMode && orientation && randomResult.success && !randomResult.file) {
+        randomResult = await getRandomFile(context, requestUrl, dir, fileType, '');
     }
 
     const responseHeaders = new Headers(corsHeaders);
+    responseHeaders.set('Cache-Control', 'no-store');
     if (isAutoMode) {
         addClientHintsHeaders(responseHeaders);
     }
 
-    if (allRecords.length == 0) {
+    if (!randomResult.success) {
+        return new Response(JSON.stringify({ error: 'Failed to load random file index' }), {
+            status: 500,
+            headers: responseHeaders,
+        });
+    }
+
+    if (!randomResult.file) {
         return new Response(JSON.stringify({}), { status: 200, headers: responseHeaders });
     } else {
-        const randomIndex = Math.floor(Math.random() * allRecords.length);
-        const randomKey = allRecords[randomIndex];
+        const randomKey = randomResult.file;
         const randomPath = '/file/' + randomKey.name;
         let randomUrl = randomPath;
 
@@ -141,39 +147,79 @@ export async function onRequest(context) {
     }
 }
 
-async function getRandomFileList(context, url, dir, fileTypes = ['image'], orientation = '') {
+async function getRandomFile(context, url, dir, fileTypes = ['image'], orientation = '') {
     const normalizedTypes = Array.isArray(fileTypes) ? fileTypes.filter(Boolean) : ['image'];
+    if (normalizedTypes.length === 0) {
+        return { success: true, file: null };
+    }
     const readIndexTypeFilters = normalizedTypes.filter(type =>
         type === 'image' || type === 'video' || type === 'audio' || type === 'other'
     );
+    // Preserve the old MIME-substring check, including custom content values
+    // and combinations of standard types with custom values.
+    const mimeContains = normalizedTypes;
 
-    const typeKey = normalizedTypes.slice().sort().join(',');
-    const cacheKey = `${url.origin}/api/randomFileList?dir=${dir}&content=${typeKey}&orientation=${orientation}`;
-
-    // 检查缓存中是否有记录，有则直接返回
-    const cache = caches.default;
-    const cacheRes = await cache.match(cacheKey);
-    if (cacheRes) {
-        return JSON.parse(await cacheRes.text());
+    const indexed = await queryRandomIndexCandidate(context, {
+        directory: dir,
+        includeSubdirFiles: true,
+        accessStatus: 'normal',
+        fileType: readIndexTypeFilters,
+        mimeContains,
+        orientation,
+    });
+    if (indexed) {
+        return {
+            success: true,
+            file: indexed.file
+                ? toRandomRecord({
+                    id: indexed.file.id,
+                    metadata: indexed.file.metadata,
+                })
+                : null,
+        };
     }
 
-    let allRecords = await readIndex(context, {
+    const typeKey = normalizedTypes.slice().sort().join(',');
+    const cacheKey = buildListCacheKey(url.origin, 'random', {
+        dir,
+        content: typeKey,
+        orientation,
+    });
+
+    // Cache API keys must be real routes. The old fake /api/randomFileList key
+    // could be written, but invalidations never addressed the same entry.
+    const cached = await readListCache(cacheKey);
+    if (Array.isArray(cached)) {
+        return {
+            success: true,
+            file: cached.length > 0
+                ? cached[Math.floor(Math.random() * cached.length)]
+                : null,
+        };
+    }
+
+    const indexResult = await readIndex(context, {
         directory: dir,
         count: -1,
         includeSubdirFiles: true,
         accessStatus: 'normal',
         fileType: readIndexTypeFilters
     });
+    if (!indexResult.success) {
+        return {
+            success: false,
+            error: indexResult.error || 'Index loading failed',
+        };
+    }
 
     // 仅保留记录的name和metadata中的必要字段
-    allRecords = allRecords.files?.map(item => {
-        return {
+    let allRecords = (Array.isArray(indexResult.files) ? indexResult.files : [])
+        .map(item => ({
             name: item.id,
             FileType: item.metadata?.FileType,
             Width: item.metadata?.Width,
             Height: item.metadata?.Height
-        }
-    });
+        }));
 
     allRecords = allRecords.filter(item => {
         return normalizedTypes.some(type => item.FileType?.includes(type));
@@ -198,14 +244,23 @@ async function getRandomFileList(context, url, dir, fileTypes = ['image'], orien
         });
     }
 
-    // 缓存结果，缓存时间为24小时
-    await cache.put(cacheKey, new Response(JSON.stringify(allRecords), {
-        headers: {
-            "Content-Type": "application/json",
-        }
-    }), {
-        expirationTtl: 24 * 60 * 60
-    });
+    // Cache.put() does not accept KV-style expirationTtl. The shared helper
+    // writes an actual Cache-Control lifetime and tracks the key for invalidation.
+    await writeListCache(cacheKey, 'random', dir, allRecords);
     
-    return allRecords;
+    return {
+        success: true,
+        file: allRecords.length > 0
+            ? allRecords[Math.floor(Math.random() * allRecords.length)]
+            : null,
+    };
+}
+
+function toRandomRecord(item) {
+    return {
+        name: item?.id,
+        FileType: item?.metadata?.FileType,
+        Width: item?.metadata?.Width,
+        Height: item?.metadata?.Height
+    };
 }

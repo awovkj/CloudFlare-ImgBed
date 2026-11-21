@@ -1,12 +1,15 @@
 import { fetchOthersConfig } from '../../utils/sysConfig.js';
 import { buildCorsHeaders } from '../../utils/cors.js';
 import { getIndexMeta, readIndex } from '../../utils/indexManager.js';
+import { queryIndexStats } from '../../utils/indexQuery.js';
+import { getDatabase } from '../../utils/databaseAdapter.js';
+import { getIndexDb } from '../../utils/indexSql.js';
+import { getD1BindingIdentity } from '../../utils/d1QueryBudget.js';
 
 const ALL_ACCESS_STATUSES = ['normal', 'blocked'];
 
 const STATS_CACHE_TTL_MS = 30000;
-let cachedStats = null;
-let cachedAt = 0;
+const statsCaches = new WeakMap();
 
 function extractFileExtension(fileName, fileType) {
     const dotIndex = fileName.lastIndexOf('.');
@@ -79,17 +82,37 @@ export async function onRequest(context) {
     }
 
     const now = Date.now();
-    if (cachedStats && now - cachedAt < STATS_CACHE_TTL_MS) {
-        return new Response(cachedStats, {
-            headers: {
-                'Content-Type': 'application/json',
-                'Cache-Control': 'public, max-age=15, stale-while-revalidate=15',
-                ...corsHeaders
-            }
-        });
-    }
-
     try {
+        const cacheBinding = getD1BindingIdentity(
+            getIndexDb(env) || getDatabase(env)._settingsCacheIdentity
+        );
+        const cached = statsCaches.get(cacheBinding);
+        if (cached && now - cached.at < STATS_CACHE_TTL_MS) {
+            return new Response(cached.body, {
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Cache-Control': 'public, max-age=15, stale-while-revalidate=15',
+                    ...corsHeaders
+                }
+            });
+        }
+        const sqlStats = await queryIndexStats(context);
+        if (sqlStats) {
+            const responseBody = formatStatsResponse({
+                totalFiles: sqlStats.totalFiles,
+                totalSize: sqlStats.totalSize
+            }, sqlStats.fileTypes, sqlStats.channels);
+            statsCaches.set(cacheBinding, { body: responseBody, at: now });
+
+            return new Response(responseBody, {
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Cache-Control': 'public, max-age=15, stale-while-revalidate=15',
+                    ...corsHeaders
+                }
+            });
+        }
+
         const meta = await getIndexMeta(context);
         const baseStats = {
             totalFiles: meta.totalCount || 0,
@@ -144,8 +167,7 @@ export async function onRequest(context) {
         }));
 
         const responseBody = formatStatsResponse(baseStats, fileTypes, channels);
-        cachedStats = responseBody;
-        cachedAt = now;
+        statsCaches.set(cacheBinding, { body: responseBody, at: now });
 
         return new Response(responseBody, {
             headers: {
