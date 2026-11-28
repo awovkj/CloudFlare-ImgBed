@@ -2,30 +2,40 @@
 .file-stats-widget-container {
     position: fixed;
     left: 24px;
-    top: 50%;
-    transform: translateY(-50%);
+    top: calc(clamp(215px, 25vh, 290px) + 16px);
+    transform: none;
     z-index: 1000;
-    max-width: 420px;
-    width: 100%;
+    max-width: none;
+    width: min(340px, calc(22.5vw - 52px));
     pointer-events: none;
+}
+.file-stats-widget-container.file-stats-share-container {
+    left: auto;
+    right: 24px;
 }
 .file-stats-widget-container > * {
     pointer-events: auto;
 }
-@media (max-width: 1024px) {
-    .file-stats-widget-container {
+@media (max-width: 1280px) {
+    .file-stats-widget-container,
+    .file-stats-widget-container.file-stats-share-container {
         position: static;
+        left: auto;
+        right: auto;
         transform: none;
+        width: calc(100% - 24px);
+        max-width: 420px;
         margin: 24px auto 12px;
     }
 }
 @media (max-width: 480px) {
-    .file-stats-widget-container {
+    .file-stats-widget-container,
+    .file-stats-widget-container.file-stats-share-container {
         margin: 12px auto 8px;
         max-width: calc(100vw - 24px);
     }
 }
-</style><script src="/js/steam-theme-loader.js"></script></head><body><noscript><strong>We're sorry but sanyue_imghub doesn't work properly without JavaScript enabled. Please enable it to continue.</strong></noscript><div id="app"></div><div class="file-stats-widget-container is-pending"><div id="file-stats-widget"></div></div><script src="/js/tg-upload-lanes.js"></script><script src="/js/file-stats-widget.js"></script>
+</style><script src="/js/steam-theme-loader.js"></script></head><body><noscript><strong>We're sorry but sanyue_imghub doesn't work properly without JavaScript enabled. Please enable it to continue.</strong></noscript><div id="app"></div><div class="file-stats-widget-container is-pending"><div id="file-stats-widget"></div></div><div class="file-stats-widget-container file-stats-share-container is-pending"><div id="file-stats-share"></div></div><script src="/js/tg-upload-lanes.js"></script><script src="/js/file-stats-widget.js"></script>
 <script defer src="/js/directory-tree-enhancer.js"></script>
 <script defer src="/js/temp-link-enhancer.js"></script>
 <script defer src="/js/document-preview-enhancer.js"></script>

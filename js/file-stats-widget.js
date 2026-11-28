@@ -9,6 +9,7 @@
     const style = document.createElement('style');
     style.textContent = `
         .file-stats-widget {
+            --file-stats-hint: #5f7992;
             background: var(--theme-surface, rgba(255, 255, 255, 0.74));
             border-radius: var(--theme-radius-lg, 20px);
             padding: 18px;
@@ -23,6 +24,10 @@
             font-family: 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
             position: relative;
             overflow: hidden;
+        }
+
+        html.dark .file-stats-widget {
+            --file-stats-hint: #cbd5e1;
         }
 
         .file-stats-widget::before {
@@ -67,37 +72,43 @@
 
         .file-stats-subtitle {
             margin-top: 3px;
-            color: var(--theme-text-muted, #5f7992);
-            font-size: 9px;
-            font-weight: 600;
-            letter-spacing: 0.04em;
+            color: var(--file-stats-hint, #5f7992);
+            font-size: 10px;
+            font-weight: 700;
+            letter-spacing: 0.03em;
             white-space: nowrap;
         }
 
-        .file-stats-main {
-            display: grid;
-            grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-            gap: 12px;
-            align-items: stretch;
-            position: relative;
-            z-index: 1;
-        }
-
-        .file-stats-type-panel,
-        .file-stats-share-panel {
+        .file-stats-type-panel {
             display: flex;
             flex-direction: column;
             min-width: 0;
             min-height: 0;
         }
 
-        .file-stats-share-panel .file-stats-bar-list {
-            flex: 1;
-        }
-
         .file-stats-type-panel .file-stats-donut-container {
             flex: 1;
             justify-content: center;
+        }
+
+        .file-stats-widget--share {
+            display: flex;
+            flex-direction: column;
+        }
+
+        .file-stats-widget--share .file-stats-header {
+            align-items: flex-start;
+        }
+
+        .file-stats-widget--share .file-stats-bar-list {
+            max-height: clamp(220px, calc(100vh - 440px), 360px);
+        }
+
+        .file-stats-widget--share .file-stats-count {
+            border: 1px solid var(--theme-border, rgba(123, 164, 220, 0.28));
+            border-radius: 999px;
+            padding: 2px 7px;
+            background: var(--theme-surface-strong, rgba(255, 255, 255, 0.8));
         }
 
         .file-stats-channel-strip {
@@ -114,8 +125,8 @@
 
         .file-stats-channel-strip-title {
             flex: 0 0 auto;
-            color: var(--theme-text-muted, #5f7992);
-            font-size: 9px;
+            color: var(--file-stats-hint, #5f7992);
+            font-size: 10px;
             font-weight: 700;
             letter-spacing: 0.03em;
         }
@@ -144,8 +155,8 @@
             border-radius: 999px;
             background: var(--theme-surface-strong, rgba(255, 255, 255, 0.8));
             color: var(--theme-text, #15314b);
-            font-size: 8px;
-            font-weight: 600;
+            font-size: 8.5px;
+            font-weight: 700;
             white-space: nowrap;
             overflow: hidden;
             text-overflow: ellipsis;
@@ -157,23 +168,15 @@
         }
 
         .file-stats-channel-chip strong {
-            color: var(--theme-text-muted, #5f7992);
-            font-size: 8px;
-            font-weight: 600;
-        }
-
-        .file-stats-panel-head {
-            display: flex;
-            align-items: baseline;
-            justify-content: space-between;
-            gap: 6px;
-            margin-bottom: 8px;
+            color: var(--file-stats-hint, #5f7992);
+            font-size: 8.5px;
+            font-weight: 700;
         }
 
         .file-stats-count {
-            color: var(--theme-text-muted, #5f7992);
-            font-size: 9px;
-            font-weight: 600;
+            color: var(--file-stats-hint, #5f7992);
+            font-size: 9.5px;
+            font-weight: 700;
             white-space: nowrap;
         }
 
@@ -192,7 +195,7 @@
         /* ---- 汇总卡片 ---- */
         .file-stats-grid {
             display: grid;
-            grid-template-columns: 1fr 1fr;
+            grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr);
             gap: 8px;
             margin-bottom: 12px;
             position: relative;
@@ -221,7 +224,7 @@
         }
 
         .file-stats-value {
-            font-size: 22px;
+            font-size: clamp(17px, 1.2vw, 22px);
             font-weight: 800;
             margin-bottom: 3px;
             letter-spacing: -0.5px;
@@ -261,11 +264,7 @@
             margin-bottom: 8px;
             text-align: left;
             letter-spacing: 0.03em;
-            color: var(--theme-text-muted, #5f7992);
-        }
-
-        .file-stats-share-panel .file-stats-chart-title {
-            margin-bottom: 0;
+            color: var(--file-stats-hint, #5f7992);
         }
 
         /* 环形图 */
@@ -306,11 +305,11 @@
         }
 
         .file-stats-donut-center-label {
-            font-size: 8px;
-            color: var(--theme-text-muted, #5f7992);
-            font-weight: 600;
+            font-size: 9px;
+            color: var(--file-stats-hint, #5f7992);
+            font-weight: 700;
             text-transform: uppercase;
-            letter-spacing: 0.5px;
+            letter-spacing: 0.4px;
         }
 
         .file-stats-donut-legend {
@@ -338,8 +337,8 @@
         }
 
         .file-stats-legend-value {
-            color: var(--theme-text-muted, #5f7992);
-            font-weight: 500;
+            color: var(--file-stats-hint, #5f7992);
+            font-weight: 700;
             font-size: 9px;
             margin-left: 1px;
         }
@@ -420,9 +419,9 @@
         }
 
         .file-stats-bar-size {
-            font-size: 9px;
-            font-weight: 600;
-            color: var(--theme-text-muted, #5f7992);
+            font-size: 9.5px;
+            font-weight: 700;
+            color: var(--file-stats-hint, #5f7992);
             flex-shrink: 0;
             white-space: nowrap;
             text-align: right;
@@ -431,9 +430,9 @@
         .file-stats-empty {
             padding: 18px 8px;
             text-align: center;
-            color: var(--theme-text-muted, #5f7992);
+            color: var(--file-stats-hint, #5f7992);
             font-size: 11px;
-            font-weight: 600;
+            font-weight: 700;
         }
 
         /* ---- 顶部刷新操作 ---- */
@@ -467,7 +466,7 @@
             padding: 24px 14px;
             font-size: 13px;
             font-weight: 600;
-            color: var(--theme-text-muted, #5f7992);
+            color: var(--file-stats-hint, #5f7992);
             position: relative;
             z-index: 1;
         }
@@ -501,12 +500,8 @@
         }
 
         @media (max-width: 560px) {
-            .file-stats-main {
-                grid-template-columns: 1fr;
-            }
-
-            .file-stats-bar-list {
-                max-height: 220px;
+            .file-stats-widget--share .file-stats-bar-list {
+                max-height: 320px;
             }
 
             .file-stats-subtitle {
@@ -528,6 +523,8 @@
         constructor(containerId) {
             this.container = document.getElementById(containerId);
             this.containerWrapper = this.container ? this.container.parentElement : null;
+            this.shareContainer = document.getElementById('file-stats-share');
+            this.shareContainerWrapper = this.shareContainer ? this.shareContainer.parentElement : null;
             this.currentAbortController = null;
             this.inflightPromise = null;
             this.cacheKey = 'file-stats-widget-cache-v2';
@@ -544,19 +541,22 @@
         }
 
         setPendingState() {
-            if (this.containerWrapper) {
-                this.containerWrapper.classList.add('is-pending');
-                this.containerWrapper.classList.remove('is-ready');
+            for (const wrapper of [this.containerWrapper, this.shareContainerWrapper]) {
+                if (wrapper) {
+                    wrapper.classList.add('is-pending');
+                    wrapper.classList.remove('is-ready');
+                }
             }
-            if (this.container) {
-                this.container.style.display = 'none';
-            }
+            if (this.container) this.container.style.display = 'none';
+            if (this.shareContainer) this.shareContainer.style.display = 'none';
         }
 
         setReadyState() {
-            if (this.containerWrapper) {
-                this.containerWrapper.classList.remove('is-pending');
-                this.containerWrapper.classList.add('is-ready');
+            for (const wrapper of [this.containerWrapper, this.shareContainerWrapper]) {
+                if (wrapper) {
+                    wrapper.classList.remove('is-pending');
+                    wrapper.classList.add('is-ready');
+                }
             }
         }
 
@@ -572,6 +572,18 @@
                 </div>
                 <div class="file-stats-loading">正在加载统计数据...</div>
             `;
+            if (this.shareContainer) {
+                this.shareContainer.className = 'file-stats-widget file-stats-widget--share';
+                this.shareContainer.innerHTML = `
+                    <div class="file-stats-header">
+                        <div class="file-stats-heading">
+                            <h3>📊 类型存储占比</h3>
+                            <div class="file-stats-subtitle">正在汇总占用空间</div>
+                        </div>
+                    </div>
+                    <div class="file-stats-loading">正在加载...</div>
+                `;
+            }
         }
 
         shouldShowWidget() {
@@ -589,6 +601,7 @@
             }
             if (this.shouldShowWidget()) {
                 this.container.style.display = 'block';
+                if (this.shareContainer) this.shareContainer.style.display = 'block';
                 this.setReadyState();
                 const html = this.container.innerHTML || '';
                 if (!html || html.includes('正在加载统计数据') || html.includes('加载失败')) {
@@ -597,6 +610,7 @@
                 }
             } else {
                 this.container.style.display = 'none';
+                if (this.shareContainer) this.shareContainer.style.display = 'none';
             }
         }
 
@@ -672,8 +686,19 @@
                 this.containerWrapper.style.display = 'none';
                 this.containerWrapper.remove();
             }
+            if (this.shareContainer) {
+                this.shareContainer.innerHTML = '';
+                this.shareContainer.style.display = 'none';
+            }
+            if (this.shareContainerWrapper) {
+                this.shareContainerWrapper.innerHTML = '';
+                this.shareContainerWrapper.style.display = 'none';
+                this.shareContainerWrapper.remove();
+            }
             this.container = null;
             this.containerWrapper = null;
+            this.shareContainer = null;
+            this.shareContainerWrapper = null;
         }
 
         getCache() {
@@ -819,6 +844,19 @@
                         <div class="file-stats-error">${this.escapeHtml(error.message)}</div>
                     `;
                 }
+                if (this.shareContainer) {
+                    this.shareContainer.className = 'file-stats-widget file-stats-widget--share';
+                    this.shareContainer.style.display = 'block';
+                    this.shareContainer.innerHTML = `
+                        <div class="file-stats-header">
+                            <div class="file-stats-heading">
+                                <h3>📊 类型存储占比</h3>
+                                <div class="file-stats-subtitle">数据读取失败</div>
+                            </div>
+                        </div>
+                        <div class="file-stats-empty">暂不可用</div>
+                    `;
+                }
             }
         }
 
@@ -925,7 +963,7 @@
             const allChannels = stats.channelsList
                 .filter(channel => channel.size > 0)
                 .sort((a, b) => b.size - a.size);
-            const visibleChannels = allChannels.slice(0, 2);
+            const visibleChannels = allChannels.slice(0, 1);
             const hiddenChannelCount = Math.max(0, allChannels.length - visibleChannels.length);
             const channelChips = visibleChannels.map((channel, index) => `
                 <span class="file-stats-channel-chip" title="${this.escapeHtml(channel.channel)} · ${this.formatSize(channel.size)}">
@@ -946,6 +984,8 @@
                 `
                 : '';
 
+            this.container.className = 'file-stats-widget';
+            this.container.style.display = 'block';
             this.container.innerHTML = `
                 <div class="file-stats-header">
                     <div class="file-stats-heading">
@@ -966,23 +1006,28 @@
                     </div>
                 </div>
 
-                <div class="file-stats-main">
-                    <div class="file-stats-chart-section file-stats-type-panel">
-                        <div class="file-stats-chart-title">文件类型分布</div>
-                        ${typeDonut}
-                    </div>
-
-                    <div class="file-stats-chart-section file-stats-share-panel">
-                        <div class="file-stats-panel-head">
-                            <div class="file-stats-chart-title">类型存储占比</div>
-                            <span class="file-stats-count">${allSizeTypes.length} 种</span>
-                        </div>
-                        <div class="file-stats-bar-list">${barsHTML || '<div class="file-stats-empty">暂无数据</div>'}</div>
-                    </div>
+                <div class="file-stats-chart-section file-stats-type-panel">
+                    <div class="file-stats-chart-title">文件类型分布</div>
+                    ${typeDonut}
                 </div>
 
                 ${channelStrip}
             `;
+
+            if (this.shareContainer) {
+                this.shareContainer.className = 'file-stats-widget file-stats-widget--share';
+                this.shareContainer.style.display = 'block';
+                this.shareContainer.innerHTML = `
+                    <div class="file-stats-header">
+                        <div class="file-stats-heading">
+                            <h3>📊 类型存储占比 <span class="file-stats-live">实时</span></h3>
+                            <div class="file-stats-subtitle">按占用空间从高到低</div>
+                        </div>
+                        <span class="file-stats-count">${allSizeTypes.length} 种</span>
+                    </div>
+                    <div class="file-stats-bar-list">${barsHTML || '<div class="file-stats-empty">暂无数据</div>'}</div>
+                `;
+            }
             this.setReadyState();
         }
 
