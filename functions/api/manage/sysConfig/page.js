@@ -128,6 +128,17 @@ export async function getPageConfig(db, env) {
             category_en: 'Global Settings',
         },
         {
+            id: 'steamThemeEnabled',
+            label: '启用 Steam 图书馆风格',
+            label_en: 'Enable Steam Library Theme',
+            type: 'boolean',
+            default: false,
+            tooltip: '默认关闭。开启并保存后，首页、统计页、视频页及后台使用 Steam 图书馆风格；关闭时恢复原界面。音乐播放器页面不受影响。',
+            tooltip_en: 'Off by default. When enabled, the home, statistics, video and admin pages use the Steam Library theme; disable it to restore the original UI. The music player page is unchanged.',
+            category: '全局设置',
+            category_en: 'Global Settings',
+        },
+        {
             id: 'urlPrefix',
             label: '默认URL前缀',
             label_en: 'Default URL Prefix',
