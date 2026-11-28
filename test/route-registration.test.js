@@ -83,7 +83,7 @@ describe('route registration contract', () => {
       assert.equal(resolved.kind, 'chain', `${alias} 应走中间件链`);
     }
 
-    // /api/site/* 是 /api/manage/* 的别名，有意公开（stats.html 依赖）
+    // /api/site/* 是 /api/manage/* 的别名，有意公开（首页存储面板依赖）
     assert.ok(resolveRoute('/api/site/storage-overview'), '/api/site/storage-overview 应可解析');
     assert.ok(resolveRoute('/api/site/storage-panel'), '/api/site/storage-panel 应可解析');
   });

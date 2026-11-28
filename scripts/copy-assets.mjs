@@ -1,29 +1,17 @@
 #!/usr/bin/env node
-/** Copy the deployable root assets into .wrangler-assets/. */
-import fs   from 'fs';
+/** Build deployable assets in staging, patch the copy, then publish atomically. */
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { execFileSync } from 'child_process';
 import { copyDeployAssets } from './deploy-assets.mjs';
+import { applyAssetPatches } from './apply-asset-patches.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const root      = path.resolve(__dirname, '..');
-const dest      = path.resolve(root, '.wrangler-assets');
+const root = path.resolve(__dirname, '..');
 
-// Apply bundle patches before copying so deployment always uses the checked-in
-// behavior, even after an upstream bundle refresh.
-execFileSync(process.execPath, [path.join(root, 'scripts', 'patch-admin-session.mjs')], {
-    stdio: 'inherit'
+// copyDeployAssets copies source assets to a private staging directory, applies
+// patches only to that copy through beforePublish, and atomically swaps the
+// completed tree into .wrangler-assets. Checked-in hash bundles stay untouched.
+const copied = copyDeployAssets(root, {
+    beforePublish: applyAssetPatches,
 });
-execFileSync(process.execPath, [path.join(root, 'scripts', 'patch-music-admin-password.mjs')], {
-    stdio: 'inherit'
-});
-execFileSync(process.execPath, [path.join(root, 'scripts', 'patch-tg-upload-performance.mjs')], {
-    stdio: 'inherit'
-});
-execFileSync(process.execPath, [path.join(root, 'scripts', 'patch-hf-multipart-completion.mjs')], {
-    stdio: 'inherit'
-});
-
-const copied = copyDeployAssets(root);
-console.log(`Copied ${copied} entries to ${dest}`);
+console.log(`Copied ${copied} entries to .wrangler-assets`);

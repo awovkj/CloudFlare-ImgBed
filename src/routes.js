@@ -235,13 +235,12 @@ const STATIC_ROUTES = new Map([
     // ── /api/site：有意设计的公开端点，不是漏挂鉴权 ──
     //
     // 依赖方：
-    //   - stats.html:508            （公开统计展示页，未登录访客可见）
-    //   - js/file-stats-widget.js:358-359（管理端存储面板 widget）
+    //   - js/file-stats-widget.js（首页存储面板 widget）
     //
     // 因此这两条路由不挂 apiManageChain。暴露面由 othersConfig.showStats.enabled
     // 控制（stats.js 内部检查），默认值为 true（见 functions/utils/sysConfig.js）。
     // 若要收窄暴露面，应改默认值或在前端加登录门槛，而不是在此处加鉴权
-    // —— 加鉴权会直接打断 stats.html。
+    // —— 加鉴权会直接打断首页存储面板。
     ['/api/site/storage-overview',         [checkDatabaseConfig, getOnly(onManageStatsRequest)]],
     ['/api/site/storage-panel',            [checkDatabaseConfig, getOnly(onManageSysConfigShowStats)]],
 ]);

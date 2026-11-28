@@ -30,6 +30,41 @@ describe('deploy assets', () => {
         for (const name of ['.env', '.dev.vars', '.aws', '.workbuddy-ai', 'js/app.js.map',
             'js/app.js.gz', 'js/.env', 'static/readme', 'functions', 'node_modules']) assert.equal(exists(name), false, name);
     });
+    it('patches an isolated staging tree and publishes it atomically', () => {
+        put('index.html', 'source-index');
+        put('js/current.js', 'source-bundle');
+        put('.wrangler-assets/index.html', 'published-old');
+
+        let stagingPath = '';
+        assert.throws(() => {
+            copyDeployAssets(root, {
+                beforePublish(staging) {
+                    stagingPath = staging;
+                    assert.ok(staging.startsWith(path.join(root, '.wrangler-assets.staging-')));
+                    fs.writeFileSync(path.join(staging, 'index.html'), 'patched-partial');
+                    throw new Error('patch failure');
+                },
+            });
+        }, /patch failure/);
+
+        assert.equal(fs.readFileSync(path.join(root, 'index.html'), 'utf8'), 'source-index');
+        assert.equal(fs.readFileSync(path.join(root, 'js/current.js'), 'utf8'), 'source-bundle');
+        assert.equal(fs.readFileSync(path.join(root, '.wrangler-assets/index.html'), 'utf8'), 'published-old');
+        assert.equal(fs.existsSync(stagingPath), false, 'failed staging tree must be cleaned up');
+
+        copyDeployAssets(root, {
+            beforePublish(staging) {
+                fs.writeFileSync(path.join(staging, 'index.html'), 'patched-output');
+            },
+        });
+
+        assert.equal(fs.readFileSync(path.join(root, 'index.html'), 'utf8'), 'source-index');
+        assert.equal(fs.readFileSync(path.join(root, 'js/current.js'), 'utf8'), 'source-bundle');
+        assert.equal(fs.readFileSync(path.join(root, '.wrangler-assets/index.html'), 'utf8'), 'patched-output');
+        assert.equal(fs.readdirSync(root).some(name => name.startsWith('.wrangler-assets.staging-')), false);
+        assert.equal(fs.readdirSync(root).some(name => name.startsWith('.wrangler-assets.backup-')), false);
+    });
+
     it('removes stale nested bundles and handles file/directory type changes', () => {
         put('js/current.js'); put('.wrangler-assets/js/old.js');
         put('.wrangler-assets/removed.html'); put('.wrangler-assets/js/current.js/old');
@@ -49,7 +84,7 @@ describe('deploy assets', () => {
     });
     it('retains all public standalone pages under the repository ignore policy', () => {
         const ignored = addCommonAssetIgnores(loadAssetIgnore('.'));
-        for (const page of ['index.html', 'music.html', 'video.html', 'chat.html', 'stats.html', 'document-preview.html']) {
+        for (const page of ['index.html', 'music.html', 'video.html', 'chat.html', 'document-preview.html']) {
             assert.equal(shouldIgnoreAsset(page, ignored), false);
         }
     });

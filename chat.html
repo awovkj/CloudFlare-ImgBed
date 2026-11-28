@@ -352,13 +352,17 @@ button:disabled::after{background:transparent}
   }
 
   function escHtml(str) {
-    const d = document.createElement('div');
-    d.textContent = str == null ? '' : String(str);
-    return d.innerHTML;
+    return String(str == null ? '' : str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
   }
 
   function escAttr(str) {
-    return escHtml(str).replace(/`/g, '&#96;');
+    return escHtml(str)
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;')
+      .replace(/`/g, '&#96;');
   }
 
   async function copyMessageText(text) {
@@ -663,7 +667,7 @@ button:disabled::after{background:transparent}
 
         <section class="control-bar">
           <select class="channel-select" id="channelSelect" ${hasChannels ? '' : 'disabled'}>
-            ${state.channels.map(channel => '<option value="' + escHtml(channel.name) + '" ' + (channel.name === state.selectedChannel ? 'selected' : '') + '>' + escHtml(channel.name || 'default') + '</option>').join('')}
+            ${state.channels.map(channel => '<option value="' + escAttr(channel.name) + '" ' + (channel.name === state.selectedChannel ? 'selected' : '') + '>' + escHtml(channel.name || 'default') + '</option>').join('')}
           </select>
           <button class="secondary-btn" id="refreshBtn">刷新</button>
           <button class="secondary-btn" id="jumpBottomBtn">最新</button>
@@ -851,7 +855,7 @@ button:disabled::after{background:transparent}
     const fileName = item.fileName || '未命名文件';
     const linkStart = item.isPending
       ? '<div class="file-card-link">'
-      : '<a class="file-card-link" href="' + escHtml(fileUrl) + '" target="_blank" rel="noopener noreferrer">';
+      : '<a class="file-card-link" href="' + escAttr(fileUrl) + '" target="_blank" rel="noopener noreferrer">';
     const linkEnd = item.isPending ? '</div>' : '</a>';
     const actions = item.isPending ? '' : '<button class="message-action-btn" type="button" data-action="download-file" data-url="' + escAttr(fileUrl) + '" data-filename="' + escAttr(fileName) + '">下载</button>';
     return '<div class="message-row">' +

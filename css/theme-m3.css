@@ -119,7 +119,7 @@
   --radius-full: var(--md-shape-full);
   --ease: var(--md-ease-standard);
 
-  /* stats.html aliases */
+  /* Storage widget aliases */
   --stats-bg: var(--md-background);
   --stats-surface: var(--md-surface-container-low);
   --stats-surface-strong: var(--md-surface-container-lowest);

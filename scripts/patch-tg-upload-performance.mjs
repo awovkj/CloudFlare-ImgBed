@@ -2,10 +2,9 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { isDirectInvocation, resolvePatchTarget, writeIfChanged } from './patch-target.mjs';
 
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const uploadBundlePath = path.join(root, 'js', '274.9b7364f3.js');
+const uploadBundleRelativePath = 'js/274.9b7364f3.js';
 
 function countOccurrences(text, needle) {
     let count = 0;
@@ -32,9 +31,15 @@ function replaceExactlyOnce(text, from, to, label) {
     return text.replace(from, to);
 }
 
-let changedFiles = 0;
+/**
+ * Apply the Telegram upload performance patch to a staging asset root.
+ * The checked-in uploader bundle is input only and is never overwritten.
+ */
+export function patchTgUploadPerformance(root) {
+    const uploadBundlePath = path.join(root, uploadBundleRelativePath);
+    let changedFiles = 0;
 
-{
+    {
     let bundle = fs.readFileSync(uploadBundlePath, 'utf8');
 
     // Telegram 分片并发：4 → 2。
@@ -177,10 +182,16 @@ let changedFiles = 0;
         'Telegram clear-all lane release'
     );
 
-    if (patchedBundle !== bundle) {
-        fs.writeFileSync(uploadBundlePath, patchedBundle, 'utf8');
+    if (writeIfChanged(uploadBundlePath, bundle, patchedBundle)) {
         changedFiles += 1;
     }
+    }
+
+    return changedFiles;
 }
 
-console.log(`✓ Applied Telegram large-upload performance patch (${changedFiles} file${changedFiles === 1 ? '' : 's'} updated)`);
+if (isDirectInvocation(import.meta.url)) {
+    const root = resolvePatchTarget(import.meta.url);
+    const changedFiles = patchTgUploadPerformance(root);
+    console.log(`✓ Applied Telegram large-upload performance patch (${changedFiles} file${changedFiles === 1 ? '' : 's'} updated)`);
+}

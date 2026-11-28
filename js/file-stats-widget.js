@@ -10,9 +10,10 @@
     style.textContent = `
         .file-stats-widget {
             background: var(--theme-surface, rgba(255, 255, 255, 0.74));
-            border-radius: var(--theme-radius-lg, 24px);
-            padding: 22px;
+            border-radius: var(--theme-radius-lg, 20px);
+            padding: 18px;
             color: var(--theme-text, #15314b);
+            box-sizing: border-box;
             box-shadow: var(--theme-shadow, 0 18px 50px rgba(44, 88, 140, 0.12));
             backdrop-filter: blur(22px) saturate(150%);
             -webkit-backdrop-filter: blur(22px) saturate(150%);
@@ -38,38 +39,178 @@
             to { opacity: 1; transform: translateY(0); }
         }
 
+        .file-stats-header {
+            display: flex;
+            align-items: flex-start;
+            justify-content: space-between;
+            gap: 12px;
+            margin-bottom: 14px;
+            position: relative;
+            z-index: 1;
+        }
+
+        .file-stats-heading {
+            min-width: 0;
+        }
+
         .file-stats-widget h3 {
-            margin: 0 0 16px 0;
-            font-size: 17px;
+            margin: 0;
+            font-size: 16px;
             font-weight: 700;
             display: flex;
             align-items: center;
-            gap: 8px;
+            gap: 7px;
+            color: var(--theme-text, #15314b);
+            line-height: 1.25;
+            white-space: nowrap;
+        }
+
+        .file-stats-subtitle {
+            margin-top: 3px;
+            color: var(--theme-text-muted, #5f7992);
+            font-size: 9px;
+            font-weight: 600;
+            letter-spacing: 0.04em;
+            white-space: nowrap;
+        }
+
+        .file-stats-main {
+            display: grid;
+            grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+            gap: 12px;
+            align-items: stretch;
             position: relative;
             z-index: 1;
+        }
+
+        .file-stats-type-panel,
+        .file-stats-share-panel {
+            display: flex;
+            flex-direction: column;
+            min-width: 0;
+            min-height: 0;
+        }
+
+        .file-stats-share-panel .file-stats-bar-list {
+            flex: 1;
+        }
+
+        .file-stats-type-panel .file-stats-donut-container {
+            flex: 1;
+            justify-content: center;
+        }
+
+        .file-stats-channel-strip {
+            display: flex;
+            align-items: center;
+            gap: 7px;
+            min-width: 0;
+            margin-top: 10px;
+            padding-top: 9px;
+            border-top: 1px dashed var(--theme-border, rgba(123, 164, 220, 0.28));
+            position: relative;
+            z-index: 1;
+        }
+
+        .file-stats-channel-strip-title {
+            flex: 0 0 auto;
+            color: var(--theme-text-muted, #5f7992);
+            font-size: 9px;
+            font-weight: 700;
+            letter-spacing: 0.03em;
+        }
+
+        .file-stats-channel-list {
+            display: flex;
+            align-items: center;
+            gap: 5px;
+            min-width: 0;
+            overflow-x: auto;
+            scrollbar-width: none;
+            padding-bottom: 1px;
+        }
+
+        .file-stats-channel-list::-webkit-scrollbar {
+            display: none;
+        }
+
+        .file-stats-channel-chip {
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+            flex: 0 0 auto;
+            max-width: 132px;
+            padding: 3px 6px;
+            border-radius: 999px;
+            background: var(--theme-surface-strong, rgba(255, 255, 255, 0.8));
             color: var(--theme-text, #15314b);
+            font-size: 8px;
+            font-weight: 600;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+
+        .file-stats-channel-chip .file-stats-legend-dot {
+            width: 6px;
+            height: 6px;
+        }
+
+        .file-stats-channel-chip strong {
+            color: var(--theme-text-muted, #5f7992);
+            font-size: 8px;
+            font-weight: 600;
+        }
+
+        .file-stats-panel-head {
+            display: flex;
+            align-items: baseline;
+            justify-content: space-between;
+            gap: 6px;
+            margin-bottom: 8px;
+        }
+
+        .file-stats-count {
+            color: var(--theme-text-muted, #5f7992);
+            font-size: 9px;
+            font-weight: 600;
+            white-space: nowrap;
+        }
+
+        .file-stats-live {
+            display: inline-flex;
+            align-items: center;
+            padding: 2px 6px;
+            border-radius: 999px;
+            background: rgba(52, 143, 255, 0.1);
+            color: var(--theme-primary, #348fff);
+            font-size: 8px;
+            font-weight: 700;
+            letter-spacing: 0.04em;
         }
 
         /* ---- 汇总卡片 ---- */
         .file-stats-grid {
             display: grid;
             grid-template-columns: 1fr 1fr;
-            gap: 10px;
-            margin-bottom: 16px;
+            gap: 8px;
+            margin-bottom: 12px;
             position: relative;
             z-index: 1;
+            min-width: 0;
         }
 
         .file-stats-item {
             position: relative;
             overflow: hidden;
             background: var(--md-primary, #3b66d6);
-            padding: 14px 10px;
-            border-radius: var(--theme-radius-md, 16px);
+            padding: 12px 8px;
+            border-radius: var(--theme-radius-md, 12px);
             text-align: center;
             color: var(--md-on-primary, #fff);
             box-shadow: var(--md-elev-1, 0 1px 3px rgba(0,0,0,.08));
             border: none;
+            min-width: 0;
         }
 
         .file-stats-item::before { display: none; }
@@ -80,12 +221,15 @@
         }
 
         .file-stats-value {
-            font-size: 24px;
+            font-size: 22px;
             font-weight: 800;
-            margin-bottom: 4px;
+            margin-bottom: 3px;
             letter-spacing: -0.5px;
             position: relative;
             z-index: 1;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
         }
 
         .file-stats-label {
@@ -101,22 +245,27 @@
         /* ---- 环形图面板 ---- */
         .file-stats-chart-section {
             background: var(--theme-surface-strong, rgba(255, 255, 255, 0.88));
-            border-radius: var(--theme-radius-md, 18px);
-            padding: 14px;
-            margin-top: 12px;
+            border-radius: var(--theme-radius-md, 14px);
+            padding: 12px;
+            margin-top: 0;
             border: 1px solid var(--theme-border, rgba(123, 164, 220, 0.16));
             box-shadow: 0 8px 20px rgba(38, 86, 150, 0.05);
             position: relative;
             z-index: 1;
+            min-width: 0;
         }
 
         .file-stats-chart-title {
-            font-size: 11px;
+            font-size: 10px;
             font-weight: 700;
-            margin-bottom: 10px;
-            text-align: center;
-            letter-spacing: 0.5px;
+            margin-bottom: 8px;
+            text-align: left;
+            letter-spacing: 0.03em;
             color: var(--theme-text-muted, #5f7992);
+        }
+
+        .file-stats-share-panel .file-stats-chart-title {
+            margin-bottom: 0;
         }
 
         /* 环形图 */
@@ -195,14 +344,16 @@
             margin-left: 1px;
         }
 
-        /* ---- 水平条形图 ---- */
+        /* ---- 类型存储占比（右侧列表） ---- */
         .file-stats-bar-list {
             display: flex;
             flex-direction: column;
-            gap: 8px;
-            max-height: 200px;
+            max-height: 218px;
             overflow-y: auto;
+            overscroll-behavior: contain;
             padding-right: 4px;
+            margin-top: 4px;
+            scrollbar-width: thin;
         }
 
         .file-stats-bar-list::-webkit-scrollbar {
@@ -220,27 +371,41 @@
         }
 
         .file-stats-bar-row {
+            display: block;
+            padding: 7px 0;
+            border-bottom: 1px dashed var(--theme-border, rgba(123, 164, 220, 0.22));
+        }
+
+        .file-stats-bar-row:last-child {
+            border-bottom: 0;
+            padding-bottom: 2px;
+        }
+
+        .file-stats-bar-meta {
             display: flex;
-            align-items: center;
+            align-items: baseline;
+            justify-content: space-between;
             gap: 8px;
+            margin-bottom: 5px;
         }
 
         .file-stats-bar-label {
-            min-width: 40px;
+            min-width: 0;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
             font-size: 10px;
             font-weight: 700;
             text-transform: uppercase;
-            letter-spacing: 0.4px;
+            letter-spacing: 0.02em;
             color: var(--theme-text, #15314b);
-            flex-shrink: 0;
-            text-align: right;
         }
 
         .file-stats-bar-track {
-            flex: 1;
+            width: 100%;
             background: rgba(52, 143, 255, 0.08);
             border-radius: 999px;
-            height: 18px;
+            height: 10px;
             overflow: hidden;
             position: relative;
             min-width: 0;
@@ -260,32 +425,32 @@
             color: var(--theme-text-muted, #5f7992);
             flex-shrink: 0;
             white-space: nowrap;
-            min-width: 50px;
             text-align: right;
         }
 
-        /* ---- 底部操作 ---- */
-        .file-stats-footer {
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            margin-top: 14px;
-            position: relative;
-            z-index: 1;
+        .file-stats-empty {
+            padding: 18px 8px;
+            text-align: center;
+            color: var(--theme-text-muted, #5f7992);
+            font-size: 11px;
+            font-weight: 600;
         }
 
+        /* ---- 顶部刷新操作 ---- */
         .file-stats-refresh-btn {
+            flex: 0 0 auto;
             background: var(--md-primary, #3b66d6);
             color: var(--md-on-primary, #fff);
             border: none;
-            padding: 8px 18px;
+            padding: 6px 12px;
             border-radius: 999px;
-            font-size: 12px;
-            font-weight: 600;
+            font-size: 10px;
+            font-weight: 700;
             cursor: pointer;
-            transition: box-shadow 0.2s;
+            transition: box-shadow 0.2s, background-color 0.2s;
             box-shadow: var(--md-elev-1, 0 1px 3px rgba(0,0,0,.08));
-            letter-spacing: 0.3px;
+            letter-spacing: 0.03em;
+            white-space: nowrap;
         }
 
         .file-stats-refresh-btn:hover {
@@ -294,19 +459,6 @@
 
         .file-stats-refresh-btn:active {
             box-shadow: var(--md-elev-1, 0 1px 3px rgba(0,0,0,.08));
-        }
-
-        .file-stats-more-link {
-            color: var(--theme-primary, #348fff);
-            text-decoration: none;
-            font-size: 11px;
-            font-weight: 600;
-            transition: opacity 0.2s;
-            letter-spacing: 0.3px;
-        }
-
-        .file-stats-more-link:hover {
-            opacity: 0.7;
         }
 
         /* ---- Loading / Error ---- */
@@ -347,13 +499,27 @@
             font-weight: 600;
             color: #d13448;
         }
+
+        @media (max-width: 560px) {
+            .file-stats-main {
+                grid-template-columns: 1fr;
+            }
+
+            .file-stats-bar-list {
+                max-height: 220px;
+            }
+
+            .file-stats-subtitle {
+                white-space: normal;
+            }
+        }
     `;
     document.head.appendChild(style);
 
     const COLORS = [
-        '#348fff', '#37c6b6', '#e6a23c', '#f56c6c', '#909399',
-        '#67c23a', '#a29bfe', '#fd79a8', '#45b7d1', '#ffeaa7',
-        '#6c5ce7', '#00b894', '#ff6b6b', '#4ecdc4', '#96ceb4'
+        '#ff8fab', '#72b7ef', '#ffd23f', '#8ed7b0', '#b69cff', '#ffb45e',
+        '#ff6b6b', '#4ecdc4', '#f6a6d8', '#9eb6ff', '#f2c45d', '#92d0a8',
+        '#d7a2ff', '#7ad1d1', '#f7a072'
     ];
     const STORAGE_PANEL_CONFIG_URL = '/api/site/storage-panel';
     const STORAGE_OVERVIEW_URL = '/api/site/storage-overview';
@@ -398,7 +564,12 @@
             if (!this.container) return;
             this.container.className = 'file-stats-widget';
             this.container.innerHTML = `
-                <h3>📊 存储统计</h3>
+                <div class="file-stats-header">
+                    <div class="file-stats-heading">
+                        <h3>📊 存储统计</h3>
+                        <div class="file-stats-subtitle">正在汇总存储数据</div>
+                    </div>
+                </div>
                 <div class="file-stats-loading">正在加载统计数据...</div>
             `;
         }
@@ -638,11 +809,14 @@
                     this.container.style.display = 'block';
                     this.setReadyState();
                     this.container.innerHTML = `
-                        <h3>📊 存储统计</h3>
-                        <div class="file-stats-error">加载失败: ${this.escapeHtml(error.message)}</div>
-                        <div class="file-stats-footer">
+                        <div class="file-stats-header">
+                            <div class="file-stats-heading">
+                                <h3>📊 存储统计</h3>
+                                <div class="file-stats-subtitle">数据读取失败</div>
+                            </div>
                             <button class="file-stats-refresh-btn" onclick="fileStatsWidget.loadStats(true)">重试</button>
                         </div>
+                        <div class="file-stats-error">${this.escapeHtml(error.message)}</div>
                     `;
                 }
             }
@@ -651,7 +825,7 @@
         /* ---- SVG 环形图 ---- */
         buildDonutSVG(items, centerValue, centerLabel) {
             const total = items.reduce((s, i) => s + i.value, 0);
-            if (total === 0) return '<div style="text-align:center;padding:12px;opacity:0.5;font-size:12px">暂无数据</div>';
+            if (total === 0) return '<div class="file-stats-empty">暂无数据</div>';
 
             const radius = 42;
             const circumference = 2 * Math.PI * radius;
@@ -688,53 +862,98 @@
             `;
         }
 
+        groupDonutItems(rows, valueOf, labelOf, displayOf, limit = 5) {
+            const positive = rows
+                .filter((row) => valueOf(row) > 0)
+                .sort((a, b) => valueOf(b) - valueOf(a));
+            const visible = positive.slice(0, limit).map((row) => ({
+                label: labelOf(row),
+                value: valueOf(row),
+                display: displayOf(valueOf(row)),
+            }));
+            const restTotal = positive.slice(limit).reduce((sum, row) => sum + valueOf(row), 0);
+            if (restTotal > 0) {
+                visible.push({ label: '其他', value: restTotal, display: displayOf(restTotal) });
+            }
+            return visible;
+        }
+
         renderStats(rawStats) {
             if (this.statsDisabled || !this.container) return;
             const stats = this.normalizeStats(rawStats);
 
-            /* 文件类型存储分布（条形图）- 显示更多类型，支持滚动，按大小降序排列 */
-            const topTypes = stats.fileTypesList
+            /* 右侧：类型存储占比。按大小降序，列表限高滚动，避免类型过多撑高面板。 */
+            const allSizeTypes = stats.fileTypesList
                 .filter(t => t.size > 0)
-                .sort((a, b) => b.size - a.size)
-                .slice(0, 20);
-            const maxSize = Math.max(...topTypes.map(t => t.size), 1);
+                .sort((a, b) => b.size - a.size);
+            const visibleSizeTypes = allSizeTypes.slice(0, 20);
+            const sizeTotal = allSizeTypes.reduce((sum, type) => sum + type.size, 0) || stats.totalSize || 0;
 
-            const barsHTML = topTypes.map((type, index) => {
-                const logMax = Math.log10(maxSize + 1);
-                const logSize = Math.log10(type.size + 1);
-                let pct = (logSize / logMax * 100).toFixed(1);
-                if (parseFloat(pct) < 10) pct = Math.max(10, parseFloat(pct)).toFixed(1);
+            const barsHTML = visibleSizeTypes.map((type, index) => {
+                const percent = sizeTotal > 0 ? (type.size / sizeTotal) * 100 : 0;
+                const percentLabel = percent >= 10 ? percent.toFixed(0) : percent.toFixed(1);
+                const width = Math.max(4, Math.min(100, percent));
                 const color = COLORS[index % COLORS.length];
+                const label = this.escapeHtml(type.ext.toUpperCase());
                 return `
                     <div class="file-stats-bar-row">
-                        <div class="file-stats-bar-label">${type.ext.toUpperCase()}</div>
-                        <div class="file-stats-bar-track">
-                            <div class="file-stats-bar-fill" style="width:${pct}%; background:linear-gradient(90deg,${color},${color}cc);"></div>
+                        <div class="file-stats-bar-meta">
+                            <span class="file-stats-bar-label" title="${label}">${label}</span>
+                            <span class="file-stats-bar-size">${this.formatSize(type.size)} · ${percentLabel}%</span>
                         </div>
-                        <span class="file-stats-bar-size">${this.formatSize(type.size)}</span>
+                        <div class="file-stats-bar-track" role="img" aria-label="${label} ${percentLabel}%">
+                            <div class="file-stats-bar-fill" style="width:${width}%; background:linear-gradient(90deg,${color},${color}cc);"></div>
+                        </div>
                     </div>
                 `;
             }).join('');
 
-            /* 文件类型数量环形图 */
-            const topTypesCount = stats.fileTypesList.filter(t => t.count > 0).slice(0, 6);
+            /* 左侧：文件类型数量分布（前五类 + 其他） */
+            const typeDonutItems = this.groupDonutItems(
+                stats.fileTypesList,
+                (item) => item.count,
+                (item) => item.ext.toUpperCase(),
+                (value) => String(value)
+            );
             const typeDonut = this.buildDonutSVG(
-                topTypesCount.map(t => ({ label: t.ext.toUpperCase(), value: t.count, display: String(t.count) })),
+                typeDonutItems,
                 this.formatNumber(stats.totalFiles),
                 '文件总数'
             );
 
-            /* 存储渠道大小环形图 */
-            const channelDonut = stats.channelsList.length > 0
-                ? this.buildDonutSVG(
-                    stats.channelsList.map(c => ({ label: c.channel, value: c.size, display: this.formatSize(c.size) })),
-                    this.formatSize(stats.totalSize),
-                    '总大小'
-                )
+            /* 底部：压缩后的存储渠道条，渠道再多也不会撑高面板 */
+            const allChannels = stats.channelsList
+                .filter(channel => channel.size > 0)
+                .sort((a, b) => b.size - a.size);
+            const visibleChannels = allChannels.slice(0, 2);
+            const hiddenChannelCount = Math.max(0, allChannels.length - visibleChannels.length);
+            const channelChips = visibleChannels.map((channel, index) => `
+                <span class="file-stats-channel-chip" title="${this.escapeHtml(channel.channel)} · ${this.formatSize(channel.size)}">
+                    <span class="file-stats-legend-dot" style="background:${COLORS[index % COLORS.length]}"></span>
+                    <span>${this.escapeHtml(channel.channel)}</span>
+                    <strong>${this.formatSize(channel.size)}</strong>
+                </span>
+            `).join('');
+            const channelStrip = allChannels.length > 0
+                ? `
+                    <div class="file-stats-channel-strip">
+                        <span class="file-stats-channel-strip-title">存储渠道</span>
+                        <div class="file-stats-channel-list">
+                            ${channelChips}
+                            ${hiddenChannelCount > 0 ? `<span class="file-stats-channel-chip">+${hiddenChannelCount} 个渠道</span>` : ''}
+                        </div>
+                    </div>
+                `
                 : '';
 
             this.container.innerHTML = `
-                <h3>📊 存储统计</h3>
+                <div class="file-stats-header">
+                    <div class="file-stats-heading">
+                        <h3>📊 存储统计 <span class="file-stats-live">实时</span></h3>
+                        <div class="file-stats-subtitle">文件类型、容量与渠道概览</div>
+                    </div>
+                    <button class="file-stats-refresh-btn" onclick="fileStatsWidget.loadStats(true)">刷新</button>
+                </div>
 
                 <div class="file-stats-grid">
                     <div class="file-stats-item">
@@ -747,27 +966,22 @@
                     </div>
                 </div>
 
-                <div class="file-stats-chart-section">
-                    <div class="file-stats-chart-title">文件类型分布</div>
-                    ${typeDonut}
+                <div class="file-stats-main">
+                    <div class="file-stats-chart-section file-stats-type-panel">
+                        <div class="file-stats-chart-title">文件类型分布</div>
+                        ${typeDonut}
+                    </div>
+
+                    <div class="file-stats-chart-section file-stats-share-panel">
+                        <div class="file-stats-panel-head">
+                            <div class="file-stats-chart-title">类型存储占比</div>
+                            <span class="file-stats-count">${allSizeTypes.length} 种</span>
+                        </div>
+                        <div class="file-stats-bar-list">${barsHTML || '<div class="file-stats-empty">暂无数据</div>'}</div>
+                    </div>
                 </div>
 
-                ${channelDonut ? `
-                <div class="file-stats-chart-section">
-                    <div class="file-stats-chart-title">存储渠道分布</div>
-                    ${channelDonut}
-                </div>
-                ` : ''}
-
-                <div class="file-stats-chart-section">
-                    <div class="file-stats-chart-title">类型存储占比</div>
-                    <div class="file-stats-bar-list">${barsHTML || '<div style="text-align:center;padding:8px;opacity:0.5;font-size:12px">暂无数据</div>'}</div>
-                </div>
-
-                <div class="file-stats-footer">
-                    <button class="file-stats-refresh-btn" onclick="fileStatsWidget.loadStats(true)">🔄 刷新</button>
-                    <a href="/stats.html" class="file-stats-more-link" target="_blank">完整统计 →</a>
-                </div>
+                ${channelStrip}
             `;
             this.setReadyState();
         }

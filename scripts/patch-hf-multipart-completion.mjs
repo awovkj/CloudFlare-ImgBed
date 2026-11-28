@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { isDirectInvocation, resolvePatchTarget, writeIfChanged } from './patch-target.mjs';
 
 const original = 'n.length>0&&(r.multipartParts=n,r.uploadAction=i.uploadAction);';
 const patched = 'n.length>0&&(r.multipartParts=n);';
@@ -29,11 +29,19 @@ export function redactHfUploadInfo(bundle) {
     return bundle.replace(originalLog, patchedLog);
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-    const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+/**
+ * Apply the HF commit/log patches to a staging asset root.
+ * The checked-in uploader bundle is read-only input to this process.
+ */
+export function patchHfCompletionFiles(root) {
     const file = path.join(root, 'js', '274.9b7364f3.js');
     const before = fs.readFileSync(file, 'utf8');
     const after = redactHfUploadInfo(patchHfMultipartCommit(before));
-    if (after !== before) fs.writeFileSync(file, after, 'utf8');
-    console.log(`Applied HF multipart commit patch (${after !== before ? 1 : 0} files updated)`);
+    return writeIfChanged(file, before, after) ? 1 : 0;
+}
+
+if (isDirectInvocation(import.meta.url)) {
+    const root = resolvePatchTarget(import.meta.url);
+    const changed = patchHfCompletionFiles(root);
+    console.log(`Applied HF multipart commit patch (${changed} files updated)`);
 }

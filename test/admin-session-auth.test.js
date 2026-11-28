@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 
 import { onRequest as checkAdmin } from '../functions/api/manage/check.js';
@@ -163,24 +165,43 @@ describe('admin session authentication', () => {
     assert.equal(JSON.parse(entries.get(`${SESSION_PREFIX}${token}`)).authType, 'admin');
   });
 
-  it('keeps the logout bundle patch idempotent and wired into asset copying', function () {
+  it('keeps the logout patch idempotent in staging without mutating checked-in bundles', function () {
     const targets = ['js/128.a59bdcad.js', 'js/443.08e0d7c5.js', 'js/601.e77ce138.js'];
-    const first = spawnSync(process.execPath, [logoutPatch], { encoding: 'utf8' });
-    // 受限环境（沙箱 / Windows 文件锁）下 spawn 自身可执行文件会返回
-    // status=null + EBUSY。此时跳过，避免把环境限制误报为回归。
-    if (first.status === null) {
-      this.skip();
-    }
-    assert.equal(first.status, 0, first.stderr || first.stdout);
-    const firstHashes = targets.map(hash);
-    const second = spawnSync(process.execPath, [logoutPatch], { encoding: 'utf8' });
-    assert.equal(second.status, 0, second.stderr || second.stdout);
-    assert.deepEqual(targets.map(hash), firstHashes);
+    const sourceHashes = targets.map(hash);
+    const staging = fs.mkdtempSync(path.join(os.tmpdir(), 'imgbed-logout-patch-'));
+    try {
+      for (const target of targets) {
+        const copy = path.join(staging, target);
+        fs.mkdirSync(path.dirname(copy), { recursive: true });
+        fs.copyFileSync(target, copy);
+      }
 
-    for (const target of targets) {
-      const source = fs.readFileSync(target, 'utf8');
-      assert.match(source, /fetch\("\/api\/auth\/logout",\{method:"POST",credentials:"same-origin"/);
+      const first = spawnSync(process.execPath, [logoutPatch, '--root', staging], { encoding: 'utf8' });
+      // 受限环境（沙箱 / Windows 文件锁）下 spawn 自身可执行文件会返回
+      // status=null + EBUSY。此时跳过，避免把环境限制误报为回归。
+      if (first.status === null) {
+        this.skip();
+      }
+      assert.equal(first.status, 0, first.stderr || first.stdout);
+      const firstHashes = targets.map(target => hash(path.join(staging, target)));
+
+      const second = spawnSync(process.execPath, [logoutPatch, '--root', staging], { encoding: 'utf8' });
+      assert.equal(second.status, 0, second.stderr || second.stdout);
+      assert.deepEqual(
+        targets.map(target => hash(path.join(staging, target))),
+        firstHashes,
+      );
+      assert.deepEqual(targets.map(hash), sourceHashes, 'checked-in bundles must remain byte-identical');
+
+      for (const target of targets) {
+        const staged = fs.readFileSync(path.join(staging, target), 'utf8');
+        assert.match(staged, /fetch\("\/api\/auth\/logout",\{method:"POST",credentials:"same-origin"/);
+      }
+    } finally {
+      fs.rmSync(staging, { recursive: true, force: true });
     }
-    assert.match(fs.readFileSync('scripts/copy-assets.mjs', 'utf8'), /patch-admin-session\.mjs/);
+
+    assert.match(fs.readFileSync('scripts/copy-assets.mjs', 'utf8'), /applyAssetPatches/);
+    assert.match(fs.readFileSync('scripts/apply-asset-patches.mjs', 'utf8'), /patch-admin-session\.mjs/);
   });
 });

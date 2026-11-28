@@ -482,18 +482,38 @@ html body .file-stats-widget-container .file-stats-widget::before {
   display: none !important;
 }
 
+html body .file-stats-widget-container .file-stats-header {
+  padding-bottom: 10px;
+  border-bottom: 2px dashed var(--sd-ink);
+}
+
 html body .file-stats-widget-container .file-stats-widget h3 {
-  margin-bottom: 12px;
+  margin-bottom: 0;
   color: var(--sd-ink) !important;
   font-family: var(--sd-display) !important;
-  font-size: 18px !important;
+  font-size: 17px !important;
   font-weight: 900 !important;
-  letter-spacing: 0.02em;
+  letter-spacing: 0.01em;
   text-align: left;
 }
 
+html body .file-stats-widget-container .file-stats-subtitle {
+  color: var(--sd-muted) !important;
+  font-size: 9px !important;
+  font-weight: 700 !important;
+}
+
+html body .file-stats-widget-container .file-stats-live {
+  border: 1.5px solid var(--sd-ink);
+  background: var(--sd-yellow) !important;
+  color: var(--sd-ink) !important;
+  font-family: var(--sd-font);
+  font-size: 8px !important;
+  box-shadow: 1.5px 1.5px 0 var(--sd-ink);
+}
+
 html body .file-stats-widget-container .file-stats-grid {
-  gap: 10px !important;
+  gap: 8px !important;
 }
 
 html body .file-stats-widget-container .file-stats-item {
@@ -521,19 +541,96 @@ html body .file-stats-widget-container .file-stats-value {
 
 html body .file-stats-widget-container .file-stats-label {
   color: var(--sd-ink-soft) !important;
-  font-weight: 700 !important;
+  font-size: 8px !important;
+  font-weight: 800 !important;
+  letter-spacing: 0.04em;
 }
 
 html body .file-stats-widget-container .file-stats-chart-section {
   border: 2px dashed var(--sd-ink) !important;
-  border-radius: 8px !important;
+  border-radius: 9px !important;
   background: var(--sd-paper) !important;
-  box-shadow: none !important;
+  box-shadow: 2px 2px 0 color-mix(in srgb, var(--sd-ink) 16%, transparent) !important;
+}
+
+html body .file-stats-widget-container .file-stats-share-panel {
+  background: color-mix(in srgb, var(--sd-pink) 24%, var(--sd-surface)) !important;
 }
 
 html body .file-stats-widget-container .file-stats-chart-title {
   color: var(--sd-ink) !important;
   font-weight: 800 !important;
+}
+
+html body .file-stats-widget-container .file-stats-panel-head {
+  padding-bottom: 7px;
+  border-bottom: 1.5px dashed var(--sd-ink);
+}
+
+html body .file-stats-widget-container .file-stats-count {
+  border: 1.5px solid var(--sd-ink);
+  border-radius: 999px;
+  background: var(--sd-blue) !important;
+  color: var(--sd-ink) !important;
+  padding: 1px 6px;
+  font-weight: 800 !important;
+}
+
+html body .file-stats-widget-container .file-stats-channel-strip {
+  border-top-color: color-mix(in srgb, var(--sd-ink) 42%, transparent) !important;
+}
+
+html body .file-stats-widget-container .file-stats-channel-strip-title {
+  color: var(--sd-muted) !important;
+  font-weight: 800 !important;
+}
+
+html body .file-stats-widget-container .file-stats-channel-chip {
+  border: 1px solid var(--sd-ink);
+  background: var(--sd-surface) !important;
+  color: var(--sd-ink) !important;
+  box-shadow: 1px 1px 0 color-mix(in srgb, var(--sd-ink) 38%, transparent);
+  font-weight: 700 !important;
+}
+
+html body .file-stats-widget-container .file-stats-channel-chip strong {
+  color: var(--sd-ink-soft) !important;
+}
+
+html body .file-stats-widget-container .file-stats-legend-item {
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--sd-surface);
+  color: var(--sd-ink-soft) !important;
+}
+
+html body .file-stats-widget-container .file-stats-legend-value {
+  color: var(--sd-muted) !important;
+}
+
+html body .file-stats-widget-container .file-stats-donut-center-value {
+  color: var(--sd-ink) !important;
+  font-family: var(--sd-display) !important;
+  font-weight: 900 !important;
+}
+
+html body .file-stats-widget-container .file-stats-donut-center-label {
+  color: var(--sd-muted) !important;
+}
+
+html body .file-stats-widget-container .file-stats-bar-row {
+  border-bottom-color: color-mix(in srgb, var(--sd-ink) 38%, transparent) !important;
+}
+
+html body .file-stats-widget-container .file-stats-bar-label {
+  color: var(--sd-ink) !important;
+  font-family: var(--sd-display);
+  font-size: 10px !important;
+}
+
+html body .file-stats-widget-container .file-stats-bar-size {
+  color: var(--sd-ink-soft) !important;
+  font-weight: 700 !important;
 }
 
 html body .file-stats-widget-container .file-stats-bar-track {
@@ -542,20 +639,24 @@ html body .file-stats-widget-container .file-stats-bar-track {
 }
 
 html body .file-stats-widget-container .file-stats-bar-fill {
-  background: var(--sd-yellow-soft) !important;
+  box-shadow: inset 0 -1px 0 color-mix(in srgb, var(--sd-ink) 22%, transparent);
 }
 
-html body .file-stats-widget-container .file-stats-bar-label,
-html body .file-stats-widget-container .file-stats-bar-size,
-html body .file-stats-widget-container .file-stats-legend-item,
-html body .file-stats-widget-container .file-stats-donut-center-label {
-  color: var(--sd-ink-soft) !important;
+html body .file-stats-widget-container .file-stats-bar-list {
+  scrollbar-color: var(--sd-ink) transparent;
 }
 
-html body .file-stats-widget-container .file-stats-donut-center-value {
-  color: var(--sd-ink) !important;
-  font-family: var(--sd-display) !important;
-  font-weight: 900 !important;
+html body .file-stats-widget-container .file-stats-bar-list::-webkit-scrollbar {
+  width: 5px;
+}
+
+html body .file-stats-widget-container .file-stats-bar-list::-webkit-scrollbar-thumb {
+  background: var(--sd-ink);
+  border-radius: 999px;
+}
+
+html body .file-stats-widget-container .file-stats-empty {
+  color: var(--sd-muted) !important;
 }
 
 html body .file-stats-widget-container .file-stats-refresh-btn {
@@ -571,23 +672,6 @@ html body .file-stats-widget-container .file-stats-refresh-btn:hover {
   transform: none !important;
   background: var(--sd-yellow-soft) !important;
   box-shadow: 3px 3px 0 var(--sd-ink) !important;
-}
-
-html body .file-stats-widget-container .file-stats-more-link {
-  color: var(--sd-ink) !important;
-  font-weight: 800 !important;
-  text-decoration-color: var(--sd-pink-strong) !important;
-  text-decoration-thickness: 2px !important;
-  text-underline-offset: 3px;
-}
-
-html body .file-stats-widget-container .file-stats-more-link:hover {
-  color: var(--sd-pink-strong) !important;
-  text-decoration-color: var(--sd-ink) !important;
-}
-
-html body .file-stats-widget-container .file-stats-footer {
-  border-top: 2px solid var(--sd-ink) !important;
 }
 
 /* --------------------------------------------------------------------------
@@ -1188,7 +1272,7 @@ html[data-admin-page] body .floating-save-btn.floating-save-btn {
 }
 
 /* --------------------------------------------------------------------------
-   Standalone project pages (/stats.html, /video.html, /chat.html)
+   Standalone project pages (/video.html, /chat.html)
    Only visual properties are overridden; grids, widths and offsets stay put.
    -------------------------------------------------------------------------- */
 
@@ -1203,122 +1287,6 @@ body > .app-shell#app {
 
 body > .app-shell::before {
   display: none !important;
-}
-
-/* File statistics page */
-body:has(.stats-card) {
-  background: linear-gradient(to bottom, var(--sd-yellow) 0 180px, var(--sd-paper) 180px) !important;
-}
-
-body > .container .stats-card {
-  border: 3px solid var(--sd-ink) !important;
-  border-radius: 18px !important;
-  background: var(--sd-surface) !important;
-  box-shadow: var(--sd-shadow-lg) !important;
-}
-
-body > .container .stats-card:hover {
-  box-shadow: var(--sd-shadow-lg) !important;
-}
-
-.stats-card .header h1 {
-  color: var(--sd-ink) !important;
-  font-family: var(--sd-display) !important;
-  font-weight: 900 !important;
-  text-shadow: 3px 3px 0 var(--sd-yellow);
-}
-
-.stats-card .header p {
-  color: var(--sd-muted) !important;
-}
-
-.stats-card .refresh-btn {
-  border: 2px solid var(--sd-ink) !important;
-  border-radius: 9px !important;
-  background: var(--sd-yellow) !important;
-  color: var(--sd-ink) !important;
-  box-shadow: var(--sd-shadow-sm) !important;
-  font-weight: 800 !important;
-}
-
-.stats-card .refresh-btn:hover {
-  transform: none !important;
-  background: var(--sd-yellow-soft) !important;
-  box-shadow: 4px 4px 0 var(--sd-ink) !important;
-}
-
-.stats-card .summary-item,
-.stats-card .summary-item.alt,
-.stats-card .summary-item.alt2 {
-  border: 2px solid var(--sd-ink) !important;
-  border-radius: 12px !important;
-  background: var(--sd-yellow) !important;
-  color: var(--sd-ink) !important;
-  box-shadow: var(--sd-shadow-sm) !important;
-}
-
-.stats-card .summary-item.alt {
-  background: var(--sd-blue) !important;
-}
-
-.stats-card .summary-item.alt2 {
-  background: var(--sd-pink) !important;
-}
-
-.stats-card .summary-value {
-  color: var(--sd-ink) !important;
-  font-family: var(--sd-display) !important;
-  font-weight: 900 !important;
-}
-
-.stats-card .summary-label {
-  color: var(--sd-ink-soft) !important;
-  font-weight: 700 !important;
-}
-
-.stats-card .chart-container {
-  border: 2px solid var(--sd-ink) !important;
-  border-radius: 12px !important;
-  background: var(--sd-surface) !important;
-  box-shadow: var(--sd-shadow-sm) !important;
-}
-
-.stats-card .chart-container:hover {
-  box-shadow: 4px 4px 0 var(--sd-ink) !important;
-}
-
-.stats-card .chart-title {
-  color: var(--sd-ink) !important;
-  font-weight: 800 !important;
-}
-
-.stats-card .error {
-  border: 2px solid var(--sd-ink) !important;
-  border-radius: 8px !important;
-  background: var(--sd-danger) !important;
-  color: var(--sd-ink) !important;
-}
-
-.stats-card th {
-  border-bottom: 2px solid var(--sd-ink) !important;
-  background: var(--sd-yellow-soft) !important;
-  color: var(--sd-ink) !important;
-}
-
-.stats-card td {
-  border-bottom-color: color-mix(in srgb, var(--sd-ink) 26%, transparent) !important;
-  color: var(--sd-ink) !important;
-}
-
-.stats-card tr:hover {
-  background: color-mix(in srgb, var(--sd-pink) 32%, transparent) !important;
-}
-
-.stats-card .badge {
-  border: 1.5px solid var(--sd-ink) !important;
-  background: var(--sd-blue) !important;
-  color: var(--sd-ink) !important;
-  font-weight: 800 !important;
 }
 
 /* Video page */
@@ -1537,8 +1505,7 @@ body:has(> .app-shell) {
 
 @media (max-width: 768px) {
   body > .app-shell,
-  body > .app-shell#app,
-  body > .container .stats-card {
+  body > .app-shell#app {
     box-shadow: 4px 4px 0 var(--sd-ink) !important;
   }
 }

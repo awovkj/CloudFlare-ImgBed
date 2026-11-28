@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { patchHfMultipartCommit, redactHfUploadInfo } from '../scripts/patch-hf-multipart-completion.mjs';
 
@@ -37,11 +39,27 @@ describe('bounded HF multipart frontend commit metadata', () => {
         assert.equal(Object.hasOwn(basic, 'multipartParts'), false);
     });
 
-    it('applies the maintained patch on every asset build and leaves the checked-in bundle unchanged', () => {
-        assert.match(fs.readFileSync('scripts/copy-assets.mjs', 'utf8'), /patch-hf-multipart-completion\.mjs/);
-        const before = fs.readFileSync('js/274.9b7364f3.js', 'utf8');
-        execFileSync(process.execPath, ['scripts/patch-hf-multipart-completion.mjs'], { stdio: 'pipe' });
-        assert.equal(fs.readFileSync('js/274.9b7364f3.js', 'utf8'), before);
+    it('applies the maintained patch to staging and leaves checked-in bytes unchanged', () => {
+        assert.match(fs.readFileSync('scripts/copy-assets.mjs', 'utf8'), /applyAssetPatches/);
+        assert.match(
+            fs.readFileSync('scripts/apply-asset-patches.mjs', 'utf8'),
+            /patch-hf-multipart-completion\.mjs/,
+        );
+
+        const sourcePath = 'js/274.9b7364f3.js';
+        const before = fs.readFileSync(sourcePath, 'utf8');
+        const staging = fs.mkdtempSync(path.join(os.tmpdir(), 'imgbed-hf-patch-'));
+        try {
+            const stagedPath = path.join(staging, sourcePath);
+            fs.mkdirSync(path.dirname(stagedPath), { recursive: true });
+            fs.copyFileSync(sourcePath, stagedPath);
+
+            execFileSync(process.execPath, ['scripts/patch-hf-multipart-completion.mjs', '--root', staging], { stdio: 'pipe' });
+            assert.equal(fs.readFileSync(stagedPath, 'utf8'), before);
+            assert.equal(fs.readFileSync(sourcePath, 'utf8'), before);
+        } finally {
+            fs.rmSync(staging, { recursive: true, force: true });
+        }
     });
 
     it('logs only the transfer mode instead of exposing signed part URLs or completion capabilities', () => {
