@@ -18,6 +18,7 @@ Common commands:
 | Command | Purpose |
 | --- | --- |
 | `npm test` | Run tests and verify the generated Worker routes |
+| `npm run typecheck` | Check index mutations, multipart merge states, upload policies and shared security helpers |
 | `npm run build:worker` | Run a Workers deployment dry run |
 | `npm run worker:dev` | Start local development on port `8788` |
 | `npm run worker:deploy` | Deploy the production environment |
@@ -55,6 +56,8 @@ not quotas. Hard-refresh older cached upload bundles after deploying.
 See `.dev.vars.example` for exact CORS origins and the trusted-host proxy allowlist. Configure strong administrator
 credentials before exposing this application's intentionally open setup mode.
 
+Chat now uses the existing HttpOnly user session rather than putting the upload passphrase in URLs. If you ran an older version with Chat enabled, rotate the Telegram bot token and follow the [upgrade and historical record cleanup guide](docs/maintenance-upgrade.md). Enabling WebDAV requires both a username and a password.
+
 The [audit report](docs/audit-upgrade-2026-10.md) records fixes, validation,
 conditional cleanup recommendations and remaining architecture work. `npm test`
 includes incremental typechecking; use Node >=22.12.0. No project-file deletion,
@@ -69,8 +72,8 @@ and cannot overlap a live merge in the same DO. Cleanup candidates still require
 HF multipart uploads complete against a server-issued descriptor before LFS commit
 or final metadata publication. Recovery receipts prevent blind completion replay
 after uncertain outcomes. Commit/complete JSON has a stream-counted 2 MiB schema
-budget; initialization stays at 64 KiB. Neither is a file quota. The current suite
-has 506 passing tests, with incremental typechecking and deployment dry-run checks.
+budget; initialization stays at 64 KiB. Neither is a file quota. `npm test` covers
+these contracts; `npm run build:worker` verifies the deployable bundle without publishing it.
 
 Local parser limits protect preview, not file acceptance. Remote URL import still
 has a 25 MiB/10-second safety boundary; External redirect documents require opening

@@ -1,7 +1,9 @@
 import { fetchOthersConfig, fetchUploadConfig } from '../../utils/sysConfig.js';
 import { buildCorsHeaders } from '../../utils/cors.js';
 import { userAuthCheck, UnauthorizedResponse } from '../../utils/auth/userAuth.js';
-import { CHAT_DIRECTORY, CHAT_DIRECTORY_PREFIX, CHAT_RECORD_TYPE, CHAT_SOURCE_APP, CHAT_TEXT_PREFIX, createChatTextRecordId, isChatTransferRecord, listAllKeysByPrefix } from '../../utils/chat.js';
+import { authenticate, AUTH_SCOPE } from '../../utils/auth/authCore.js';
+import { CHAT_DIRECTORY, CHAT_DIRECTORY_PREFIX, CHAT_RECORD_TYPE, CHAT_SOURCE_APP, CHAT_TEXT_PREFIX, createChatTextRecordId, hasChatTextBody, isChatTransferRecord, listAllKeysByPrefix } from '../../utils/chat.js';
+import { cleanPersistedMetadata } from '../../utils/metadata/metadataSecurity.js';
 import { getDatabase } from '../../utils/databaseAdapter.js';
 import { addFileToIndex, readIndex, batchRemoveFilesFromIndex } from '../../utils/indexManager.js';
 import { requireIndexMutation } from '../../utils/indexMutation.js';
@@ -63,6 +65,7 @@ export function jsonResponse(payload, status = 200, headers = {}) {
         headers: {
             'Content-Type': 'application/json',
             ...chatCorsHeaders,
+            'Cache-Control': 'no-store',
             ...headers,
         },
     });
@@ -92,6 +95,47 @@ export async function ensureChatAccess(context) {
     return { url, othersConfig };
 }
 
+async function getChatAdminAuth(context) {
+    const { request, env } = context;
+    try {
+        const result = await authenticate({
+            env,
+            request,
+            requiredPermission: 'admin',
+            authScope: AUTH_SCOPE.ADMIN,
+            allowOpenAdmin: false,
+        });
+        return result.authorized ? { method: result.authType } : null;
+    } catch (error) {
+        console.error('Chat administration blocked because security config could not be loaded:', error);
+        return null;
+    }
+}
+
+export async function canManageChatHistory(context) {
+    return Boolean(await getChatAdminAuth(context));
+}
+
+export async function ensureChatAdminAccess(context) {
+    const { request, env } = context;
+
+    if (request.method === 'OPTIONS') {
+        return { response: new Response(null, { status: 204, headers: chatCorsHeaders }) };
+    }
+
+    const auth = await getChatAdminAuth(context);
+    if (!auth) {
+        return { response: UnauthorizedResponse('Unauthorized') };
+    }
+
+    const othersConfig = await fetchOthersConfig(env);
+    if (!othersConfig.chatPage?.enabled) {
+        return { response: jsonResponse({ error: 'Chat page is disabled', enabled: false }, 403) };
+    }
+
+    return { url: new URL(request.url), othersConfig, auth };
+}
+
 export async function getChatTelegramChannels(env, context) {
     const uploadConfig = await fetchUploadConfig(env, context);
     return uploadConfig.telegram?.channels || [];
@@ -113,13 +157,13 @@ export function resolveTelegramChannel(channels, channelName = '') {
     return channels[0];
 }
 
-export function buildChatTextMetadata(text, channel) {
+function buildChatTextMetadata(channel) {
     const timestamp = Date.now();
     return {
         SourceApp: CHAT_SOURCE_APP,
         RecordType: CHAT_RECORD_TYPE,
         MessageType: 'text',
-        MessageText: text,
+        MessageTextInValue: true,
         FileType: 'text/plain',
         FileName: `message_${timestamp}.txt`,
         FileSize: '0',
@@ -131,39 +175,30 @@ export function buildChatTextMetadata(text, channel) {
         Tags: [],
         Channel: 'TelegramNew',
         ChannelName: getChannelLabel(channel),
-        TgChatId: channel.chatId,
-        TgBotToken: channel.botToken,
-        ...(channel.proxyUrl ? { TgProxyUrl: channel.proxyUrl } : {}),
     };
 }
 
-export async function storeChatTextRecord(env, context, metadata) {
-    const db = getDatabase(env);
+export async function storeChatTextRecord(context, text, channel) {
+    const db = getDatabase(context.env);
     const recordId = createChatTextRecordId();
-    await db.put(recordId, '', { metadata });
-    await addFileToIndex(context, recordId, metadata);
-    return recordId;
+    const metadata = cleanPersistedMetadata(buildChatTextMetadata(channel));
+    await db.put(recordId, text, { metadata });
+    await requireIndexMutation(addFileToIndex(context, recordId, metadata), 'storing chat history');
+    return { id: recordId, channel: metadata.ChannelName, timestamp: metadata.TimeStamp };
+}
+
+function buildChatFileUrl(fileId) {
+    return `/file/${fileId.split('/').map(encodeURIComponent).join('/')}`;
 }
 
 export async function listChatHistory(context, options = {}) {
-    let indexResult = { files: [] };
-
-    try {
-        indexResult = await readIndex(context, {
-            directory: CHAT_DIRECTORY,
-            count: -1,
-            includeSubdirFiles: true,
-            requireFullMetadata: true,
-            requireDedicatedIndex: Boolean(options.requireDedicatedIndex),
-        });
-    } catch (error) {
-        const message = String(error?.message || '');
-        if (!message.includes('Index metadata not found') && !message.includes('Failed to get index')) {
-            throw error;
-        }
-    }
-
-    if (options.requireSuccess && indexResult?.success !== true) {
+    const indexResult = await readIndex(context, {
+        directory: CHAT_DIRECTORY,
+        count: -1,
+        includeSubdirFiles: true,
+        requireDedicatedIndex: Boolean(options.requireDedicatedIndex),
+    });
+    if (indexResult?.success !== true) {
         const indexError = new Error(
             indexResult?.error
                 ? `Failed to get chat index: ${indexResult.error}`
@@ -173,20 +208,33 @@ export async function listChatHistory(context, options = {}) {
         throw indexError;
     }
 
-    const files = (indexResult.files || []).filter(file => isChatTransferRecord(file.metadata));
-
-    return files.map(file => ({
-        id: file.id,
-        type: file.metadata?.MessageType || 'file',
-        text: file.metadata?.MessageText || '',
-        fileName: file.metadata?.FileName || file.id,
-        fileType: file.metadata?.FileType || '',
-        fileSize: file.metadata?.FileSize || '0',
-        timestamp: file.metadata?.TimeStamp || 0,
-        channel: file.metadata?.ChannelName || '',
-        url: file.metadata?.MessageType === 'file' ? `/file/${file.id}` : null,
-        isChunked: file.metadata?.IsChunked === true,
-    }));
+    const files = indexResult.files || [];
+    const needsRecord = file => file.indexMetadataOnly || indexResult.source === 'hybrid' ||
+        (options.includeText !== false && hasChatTextBody(file.metadata));
+    const ids = files.filter(needsRecord).map(file => file.id);
+    const records = ids.length ? await getDatabase(context.env).getManyWithMetadata(ids) : new Map();
+    return files.flatMap(file => {
+        const record = records.get(file.id);
+        const metadata = needsRecord(file) ? record?.metadata : file.metadata;
+        if (!isChatTransferRecord(metadata)) return [];
+        const storedText = hasChatTextBody(metadata);
+        const text = storedText ? record?.value : metadata.MessageText;
+        if (options.includeText !== false && storedText && (typeof text !== 'string' || !text.length)) {
+            throw new Error('Incomplete chat text record');
+        }
+        return [{
+            id: file.id,
+            type: metadata.MessageType || 'file',
+            text: options.includeText !== false && typeof text === 'string' ? text : '',
+            fileName: metadata.FileName || file.id,
+            fileType: metadata.FileType || '',
+            fileSize: metadata.FileSize || '0',
+            timestamp: metadata.TimeStamp || 0,
+            channel: metadata.ChannelName || '',
+            url: metadata.MessageType === 'file' ? buildChatFileUrl(file.id) : null,
+            isChunked: metadata.IsChunked === true,
+        }];
+    });
 }
 
 export async function clearChatHistory(context) {
@@ -200,7 +248,7 @@ export async function clearChatHistory(context) {
     // Clearing is destructive. Do not interpret a failed index read as an
     // empty history and fall through to deleting unindexed chat text keys.
     const history = await listChatHistory(context, {
-        requireSuccess: true,
+        includeText: false,
         // Once a dedicated index is configured, a readable KV snapshot is
         // too old to be a safe source for a destructive clear operation.
         requireDedicatedIndex: Boolean(env.img_index),

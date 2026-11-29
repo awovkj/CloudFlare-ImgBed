@@ -2,7 +2,6 @@ import {
     ensureChatAccess,
     getChatTelegramChannels,
     resolveTelegramChannel,
-    buildChatTextMetadata,
     storeChatTextRecord,
     sendTelegramText,
     jsonResponse,
@@ -32,15 +31,12 @@ export async function onRequest(context) {
 
         await sendTelegramText(channel, text);
 
-        const metadata = buildChatTextMetadata(text, channel);
-        const id = await storeChatTextRecord(context.env, context, metadata);
-
-        return jsonResponse({
-            success: true,
-            id,
-            channel: metadata.ChannelName,
-            timestamp: metadata.TimeStamp,
-        });
+        try {
+            const record = await storeChatTextRecord(context, text, channel);
+            return jsonResponse({ success: true, ...record });
+        } catch {
+            return jsonResponse({ delivered: true, error: 'Telegram 已接收消息，但历史记录保存失败。请先核对记录，不要直接重发。' }, 503);
+        }
     } catch (error) {
         const status = Number(error?.status || 0);
         return jsonResponse({ error: error.message || 'Failed to send text message' }, status >= 400 && status < 600 ? status : 500);

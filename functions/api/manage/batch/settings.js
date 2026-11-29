@@ -26,6 +26,7 @@ function jsonResponse(data, status = 200) {
     status,
     headers: {
       'Content-Type': 'application/json',
+      'Cache-Control': 'no-store',
       ...corsHeaders,
     },
   });
@@ -97,6 +98,51 @@ function stripManagePrefix(key) {
   return key;
 }
 
+async function listKeysForPrefix(db, prefix) {
+  const keys = new Set();
+  let cursor = null;
+  const seenCursors = new Set();
+
+  do {
+    const listOptions = {
+      prefix,
+      limit: 1000,
+    };
+
+    if (cursor) {
+      listOptions.cursor = cursor;
+    }
+
+    const listResult = await db.list(listOptions);
+    if (!listResult || !Array.isArray(listResult.keys)) {
+      throw new Error(`Database list operation failed for prefix ${prefix}`);
+    }
+
+    for (const item of listResult.keys) {
+      if (item && typeof item.name === 'string' && item.name) {
+        keys.add(item.name);
+      }
+    }
+
+    const nextCursor = listResult.cursor || null;
+    if (listResult.list_complete === false && !nextCursor) {
+      throw new Error(`Database list operation reported incomplete results without a cursor for prefix ${prefix}`);
+    }
+    if (nextCursor !== null) {
+      if (typeof nextCursor !== 'string') {
+        throw new Error(`Database list operation returned an invalid cursor for prefix ${prefix}`);
+      }
+      if (seenCursors.has(nextCursor)) {
+        throw new Error(`Database list cursor did not advance for prefix ${prefix}`);
+      }
+      seenCursors.add(nextCursor);
+    }
+    cursor = nextCursor;
+  } while (cursor);
+
+  return keys;
+}
+
 /**
  * 处理 GET 请求 - 读取所有系统设置
  * 
@@ -110,67 +156,60 @@ export async function onRequestGet(context) {
     // 获取数据库实例（认证已由 _middleware.js 处理）
     const db = getDatabase(env);
 
-    // 3. 列出所有 manage@ 前缀的键
+    const allKeys = new Set();
+    for (const prefix of ['manage@sysConfig@', 'manage@']) {
+      const keys = await listKeysForPrefix(db, prefix);
+      for (const key of keys) {
+        allKeys.add(key);
+      }
+    }
+
     const settings = {};
-    let cursor = null;
-    
-    do {
-      // 构建 list 请求选项
-      const listOptions = {
-        prefix: 'manage@',
-        limit: 1000,
-      };
-      
-      if (cursor) {
-        listOptions.cursor = cursor;
+    const readErrors = [];
+
+    for (const key of [...allKeys].sort()) {
+      // 跳过索引相关键
+      if (isIndexRelatedKey(key)) {
+        continue;
       }
 
-      // 执行 KV list 操作
-      const listResult = await db.list(listOptions);
+      // 读取设置值
+      try {
+        const value = await db.get(key);
 
-      // 检查响应格式
-      if (!listResult || !listResult.keys || !Array.isArray(listResult.keys)) {
-        return errorResponse('Database list operation failed', 500);
-      }
-
-      // 处理每个键
-      for (const item of listResult.keys) {
-        const key = item.name;
-        
-        // 跳过索引相关键
-        if (isIndexRelatedKey(key)) {
-          continue;
+        if (value === null || value === undefined) {
+          throw new Error('Setting value is missing');
         }
 
-        // 读取设置值
+        // 尝试解析 JSON，如果失败则保留原始字符串
+        let parsedValue;
         try {
-          const value = await db.get(key);
-          
-          if (value !== null && value !== undefined) {
-            // 尝试解析 JSON，如果失败则保留原始字符串
-            let parsedValue;
-            try {
-              parsedValue = JSON.parse(value);
-            } catch {
-              parsedValue = value;
-            }
-            
-            // 使用移除前缀后的键名
-            const settingKey = stripManagePrefix(key);
-            settings[settingKey] = parsedValue;
-          }
-        } catch (valueError) {
-          // 读取值失败时记录错误但继续处理
-          console.error(`Failed to read value for ${key}:`, valueError);
+          parsedValue = JSON.parse(value);
+        } catch {
+          parsedValue = value;
         }
+
+        // 使用移除前缀后的键名
+        const settingKey = stripManagePrefix(key);
+        settings[settingKey] = parsedValue;
+      } catch (valueError) {
+        console.error(`Failed to read value for ${key}:`, valueError);
+        readErrors.push({
+          key,
+          error: valueError?.message || String(valueError),
+        });
       }
+    }
 
-      // 更新 cursor 用于下一次迭代
-      cursor = listResult.cursor || null;
-      
-    } while (cursor);
+    if (readErrors.length > 0) {
+      return jsonResponse({
+        success: false,
+        error: `Failed to read ${readErrors.length} setting(s)`,
+        errors: readErrors.slice(0, 10),
+      }, 500);
+    }
 
-    // 4. 返回成功响应
+    // 返回成功响应
     return jsonResponse({
       success: true,
       settings,

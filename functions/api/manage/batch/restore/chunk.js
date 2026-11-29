@@ -5,6 +5,7 @@
  */
 
 import { getDatabase } from '../../../../utils/databaseAdapter.js';
+import { hasChatTextBody } from '../../../../utils/chat.js';
 import { cleanPersistedMetadata } from '../../../../utils/metadata/metadataSecurity.js';
 
 // CORS 跨域响应头
@@ -39,6 +40,17 @@ function errorResponse(message, status = 400, details = null) {
   return jsonResponse(responseData, status);
 }
 
+function isNonEmptyPlainObject(value) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return false;
+  }
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) {
+    return false;
+  }
+  return Object.keys(value).length > 0;
+}
+
 /**
  * 处理 POST 请求 - 恢复一批文件数据
  */
@@ -61,7 +73,7 @@ export async function onRequestPost(context) {
       return errorResponse('type must be "files" or "settings"', 400);
     }
     
-    if (!data || typeof data !== 'object') {
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
       return errorResponse('data must be an object', 400);
     }
 
@@ -74,18 +86,23 @@ export async function onRequestPost(context) {
       // 恢复文件数据 - 并行写入
       const filePromises = Object.entries(data).map(async ([key, fileData]) => {
         try {
-          const metadata = cleanPersistedMetadata(fileData.metadata);
-          if (fileData.value) {
-            // 有 value 的文件（如 Telegram/Discord 分块文件）
-            await db.put(key, fileData.value, {
-              metadata
-            });
-          } else if (fileData.metadata) {
-            // 只有元数据的文件
-            await db.put(key, '', {
-              metadata
-            });
+          if (!fileData || typeof fileData !== 'object' || Array.isArray(fileData)) {
+            throw new Error('Invalid file record');
           }
+          if (!isNonEmptyPlainObject(fileData.metadata)) {
+            throw new Error('File record requires a non-empty metadata object');
+          }
+          const metadata = cleanPersistedMetadata(fileData.metadata);
+          if (hasChatTextBody(metadata) &&
+              (typeof fileData.value !== 'string' || fileData.value.length === 0)) {
+            throw new Error('Chat text record requires a non-empty string value');
+          }
+          const valueToStore = fileData.value === null || fileData.value === undefined
+            ? ''
+            : fileData.value;
+          await db.put(key, valueToStore, {
+            metadata
+          });
           return { success: true };
         } catch (error) {
           return { success: false, key, error: error.message };
@@ -128,12 +145,19 @@ export async function onRequestPost(context) {
       }
     }
 
-    return jsonResponse({
-      success: true,
+    const success = failedCount === 0;
+    const responseData = {
+      success,
       restoredCount,
       failedCount,
       errors: errors.length > 0 ? errors.slice(0, 10) : undefined // 只返回前10个错误
-    });
+    };
+    if (!success) {
+      responseData.error = `Failed to restore ${failedCount} record(s)`;
+    }
+
+    const status = success ? 200 : (restoredCount > 0 ? 207 : 500);
+    return jsonResponse(responseData, status);
 
   } catch (error) {
     console.error('Error in BatchRestoreChunkAPI:', error);

@@ -138,6 +138,7 @@ D1Database.prototype.listSettings = function(options) {
     options = options || {};
     var prefix = options.prefix || '';
     var limit = options.limit || 1000;
+    var cursor = options.cursor || null;
     
     var query = 'SELECT key, value FROM settings';
     var params = [];
@@ -146,19 +147,30 @@ D1Database.prototype.listSettings = function(options) {
         query += ' WHERE substr(key, 1, ?) = ?';
         params.push(prefix.length, prefix);
     }
+
+    if (cursor) {
+        query += prefix ? ' AND' : ' WHERE';
+        query += ' key > ?';
+        params.push(cursor);
+    }
     
     query += ' ORDER BY key LIMIT ?';
-    params.push(limit);
+    params.push(limit + 1);
     
     var stmt = this._prepare(query);
     if (params.length > 0) {
         stmt = stmt.bind.apply(stmt, params);
     }
     return stmt.all().then(function(response) {
+        var rows = response.results || [];
+        var hasMore = rows.length > limit;
+        if (hasMore) rows.pop();
         return {
-            keys: (response.results || []).map(function(row) {
+            keys: rows.map(function(row) {
                 return { name: row.key, value: row.value };
-            })
+            }),
+            cursor: hasMore && rows.length > 0 ? rows[rows.length - 1].key : null,
+            list_complete: !hasMore
         };
     });
 };

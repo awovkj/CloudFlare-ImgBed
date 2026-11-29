@@ -5,7 +5,10 @@ import { getUploadConfig } from '../functions/api/manage/sysConfig/upload.js';
 import { readFileWithCache, purgeFileCache } from '../functions/utils/fileCache.js';
 import { buildListCacheKey, readListCache, writeListCache, purgeListCache } from '../functions/utils/listCache.js';
 import { purgeCFCache, purgePublicFileListCache, purgeRandomFileListCache } from '../functions/utils/purgeCache.js';
-import { serializeFileRecordForManagement } from '../functions/utils/metadata/metadataView.js';
+import {
+    serializeFileRecordForManagement,
+    serializeFileRecordsForManagement
+} from '../functions/utils/metadata/metadataView.js';
 
 class ExpiringCache {
     constructor() {
@@ -313,5 +316,68 @@ describe('free-tier cache integration and expiry', () => {
         assert.equal(reads, 1);
         await serializeFileRecordForManagement(db, {}, { id: 'photo.jpg', metadata: full.metadata }, viewContext);
         assert.equal(reads, 1);
+    });
+
+    it('hydrates a management page with one bulk metadata read', async () => {
+        let bulkReads = 0;
+        let individualReads = 0;
+        let requestedIds = [];
+        const records = Array.from({ length: 50 }, (_, index) => ({
+            id: `photo-${index}.jpg`,
+            indexMetadataOnly: true,
+            metadata: {
+                FileName: `photo-${index}.jpg`,
+                Channel: 'S3',
+                ChannelName: 'fixture',
+            },
+        }));
+        const db = {
+            async getManyWithMetadata(ids) {
+                bulkReads++;
+                requestedIds = ids;
+                return new Map(ids.map(id => [id, {
+                    metadata: {
+                        FileName: id,
+                        Channel: 'S3',
+                        ChannelName: 'fixture',
+                        S3FileKey: `original/${id}`,
+                        UploadIP: 'fixture-ip',
+                    },
+                }]));
+            },
+            async getWithMetadata() {
+                individualReads++;
+                throw new Error('per-record hydration must not run');
+            },
+        };
+        const viewContext = {
+            uploadConfig: {
+                s3: {
+                    channels: [{
+                        name: 'fixture',
+                        endpoint: 'https://objects.example',
+                        bucketName: 'photos',
+                        pathStyle: true,
+                    }],
+                },
+            },
+        };
+
+        const hydrated = await serializeFileRecordsForManagement(
+            db,
+            {},
+            records,
+            viewContext
+        );
+
+        assert.equal(bulkReads, 1);
+        assert.equal(individualReads, 0);
+        assert.equal(requestedIds.length, records.length);
+        assert.equal(hydrated.length, records.length);
+        assert.equal(hydrated[0].metadata.UploadIP, 'fixture-ip');
+        assert.equal(
+            hydrated[49].metadata.S3Location,
+            'https://objects.example/photos/original/photo-49.jpg'
+        );
     });
 });

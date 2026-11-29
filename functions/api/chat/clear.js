@@ -1,7 +1,7 @@
-import { ensureChatAccess, clearChatHistory, jsonResponse } from './shared.js';
+import { ensureChatAdminAccess, clearChatHistory, jsonResponse } from './shared.js';
 
 export async function onRequest(context) {
-    const access = await ensureChatAccess(context);
+    const access = await ensureChatAdminAccess(context);
     if (access.response) {
         return access.response;
     }

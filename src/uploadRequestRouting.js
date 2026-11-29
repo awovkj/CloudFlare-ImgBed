@@ -24,12 +24,14 @@ export function isRouteUploadIdMismatchError(error) {
     return error?.code === 'ROUTE_UPLOAD_ID_MISMATCH';
 }
 
+/** @param {string | null} routeUploadId @param {string | null} requestUploadId @param {string} [message] */
 export function assertRouteUploadIdMatches(routeUploadId, requestUploadId, message) {
     if (routeUploadId && requestUploadId && routeUploadId !== requestUploadId) {
         throw new RouteUploadIdMismatchError(message);
     }
 }
 
+/** @param {Request} request */
 export function extractRouteUploadId(request) {
     const url = new URL(request.url);
     const queryUploadId = url.searchParams.get('uploadId');
@@ -52,6 +54,7 @@ export function extractRouteUploadId(request) {
  * 合并请求 body 仅含 uploadId/totalChunks 等小字段（无文件数据），
  * 即使浏览器使用 chunked 编码（无 Content-Length header）也应解析 body
  * 提取 uploadId，否则合并请求无法路由到 DO，回退 Worker 会因子请求超限返回 503/500。
+ * @param {Request} request
  */
 export async function extractUploadId(request) {
     const url = new URL(request.url);

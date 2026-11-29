@@ -444,6 +444,28 @@ describe('chat history clearing reliability', () => {
         }
     });
 
+    for (const [scenario, cursor] of [['missing cursor', undefined], ['repeated cursor', 'same-page']]) {
+        it(`does not clear a partial chat key listing (${scenario})`, async () => {
+            const textId = '__chat_text__/retained.txt';
+            const fixture = await createFixture([{ id: textId, metadata: chatMetadata('retained.txt', 300) }]);
+            const list = fixture.kv.list.bind(fixture.kv);
+            let pages = 0;
+            fixture.kv.list = options => {
+                if (options.prefix !== '__chat_text__/') return list(options);
+                assert.ok(++pages <= 2, 'pagination must stop when it cannot advance');
+                return { keys: [{ name: textId }], cursor, list_complete: false };
+            };
+            try {
+                await assert.rejects(clearChatHistory(fixture.context), /Incomplete chat key listing/);
+                assert.equal(pages, cursor ? 2 : 1);
+                assert.deepEqual(fixture.kv.deletes, []);
+                assert.equal(fixture.d1.raw.prepare('SELECT COUNT(*) AS count FROM file_index').get().count, 1);
+            } finally {
+                fixture.d1.close();
+            }
+        });
+    }
+
     it('aborts candidate metadata failures before deleting any history or remote objects', async () => {
         const textId = '__chat_text__/read-retained.txt';
         const fileId = '__chat__/read-retained.png';

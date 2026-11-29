@@ -15,6 +15,7 @@ import { getDatabase } from '../utils/databaseAdapter.js';
 import { authenticate, AUTH_SCOPE } from '../utils/auth/authCore.js';
 import { validateSession } from '../utils/auth/sessionManager.js';
 import { validateApiToken } from '../utils/auth/tokenValidator.js';
+import { getAdminCredentialState } from '../utils/auth/adminCredentials.js';
 import {
     resolveDiscordCredentials,
     resolveHuggingFaceCredentials,
@@ -63,13 +64,24 @@ async function serveFile(context) {
 
     // Fetch security config, admin-preview auth and file record in parallel
     // (independent KV round-trips on the hot file-serving path)
-    const securityConfigPromise = fetchSecurityConfig(env);
+    const securityConfigPromise = fetchSecurityConfig(env).catch(error => {
+        console.error('File serving blocked because security config could not be loaded:', error);
+        return null;
+    });
     const [securityConfig, fileAccess, fileSource] = await Promise.all([
         securityConfigPromise,
         buildFileAccessContext(context, securityConfigPromise),
         readFileWithCache(context, fileId, db),
     ]);
     const imgRecord = fileSource.record;
+    if (!securityConfig) {
+        fileSource.response?.body?.cancel().catch(() => {});
+        const unavailable = new Response('Security config unavailable', {
+            status: 503,
+            headers: { 'Cache-Control': 'no-store' },
+        });
+        return request.method === 'HEAD' ? new Response(null, unavailable) : unavailable;
+    }
     context.securityConfig = securityConfig;
     // 若上游已设置 fileAccess（如 /temp/{token} 转发），保留之；否则使用本次构建的结果
     if (!context.fileAccess) {
@@ -233,18 +245,34 @@ async function buildFileAccessContext(context, securityConfigPromise) {
     };
 
     if (fileAccess.isAdminPreview) {
+        let security;
+        try {
+            security = await securityConfigPromise;
+        } catch (e) {
+            console.error('Admin preview auth failed:', e.message);
+            return fileAccess;
+        }
+        if (!security?.auth?.admin) {
+            console.error('Admin preview auth blocked: security config is unavailable');
+            return fileAccess;
+        }
+
+        const { adminConfigured, adminMisconfigured } = getAdminCredentialState(security);
+        if (adminMisconfigured) {
+            console.error('Admin preview auth blocked: admin authentication is misconfigured');
+            return fileAccess;
+        }
+
         try {
             const session = hasAdminCookie ? await validateSession(env, request, 'admin') : { valid: false };
             if (session.valid) {
                 fileAccess.adminAuthResult = { authorized: true, authType: 'admin' };
             } else if (hasAuthorization) {
-                const security = await securityConfigPromise;
-                const configured = Boolean(security?.auth?.admin?.adminUsername?.trim() || security?.auth?.admin?.adminPassword?.trim());
-                if (configured) {
+                if (adminConfigured) {
                     fileAccess.adminAuthResult = await authenticate({ env, request, requiredPermission: 'admin', authScope: AUTH_SCOPE.ADMIN });
                 } else {
-                    // authCore's intentionally open setup mode must not turn an
-                    // arbitrary Authorization header into access to blocked files.
+                    // Open setup must not turn an arbitrary Authorization header
+                    // into preview access; an explicit admin token remains valid.
                     const token = await validateApiToken(request, getDatabase(env), 'admin');
                     fileAccess.adminAuthResult = { authorized: token.valid, authType: token.valid ? 'admin' : null };
                 }

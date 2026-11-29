@@ -66,17 +66,17 @@ class HybridTestStatement {
         return { success: true, meta: statement.run(...this.params) };
     }
 
-    all() {
+    async all() {
         this.db.apiCalls++;
         return this.execute();
     }
 
-    first() {
+    async first() {
         this.db.apiCalls++;
         return this.db.raw.prepare(this.sql).get(...this.params) || null;
     }
 
-    run() {
+    async run() {
         this.db.apiCalls++;
         return this.execute();
     }

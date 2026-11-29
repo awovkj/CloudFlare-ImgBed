@@ -10,7 +10,11 @@ import { fetchUploadConfig } from '../utils/sysConfig.js';
 import { applyChatTransferMetadata, isChatRequestFromUrl, isChatUploadChannel } from '../utils/chat.js';
 import { cleanPersistedMetadataInPlace } from '../utils/metadata/metadataSecurity.js';
 import { assertRouteUploadIdMatches, createRouteUploadIdMismatchResponse } from '../../src/uploadRequestRouting.js';
-import { getEffectiveMergeLeaseUntil, isCleanupProtectedByMerge } from './chunkMergeState.js';
+import {
+    getEffectiveMergeLeaseUntil,
+    isCleanupProtectedByMerge,
+    mergeChunkUploadStatuses,
+} from './chunkMergeState.js';
 import { resolveContentType } from '../utils/fileTypes.js';
 import { createRequestBodyTooLargeResponse, isRequestBodyTooLargeError } from '../utils/requestLimits.js';
 import { createServerErrorResponse } from '../utils/response.js';
@@ -1875,61 +1879,7 @@ export async function checkChunkUploadStatuses(env, uploadId, totalChunks) {
 export async function getChunkUploadStatusesWithManifest(env, uploadId, totalChunks) {
     const recordStatuses = await checkChunkUploadStatuses(env, uploadId, totalChunks);
     const manifest = await getUploadManifest(env, uploadId);
-    const manifestChunks = manifest?.chunks || {};
-
-    const mergedStatuses = recordStatuses.map((recordStatus) => {
-        const manifestChunk = manifestChunks[String(recordStatus.index)];
-        if (!manifestChunk) {
-            return recordStatus;
-        }
-
-        // 如果 record 或 manifest 中任一已有 uploadResult.success，
-        // 说明分块已成功上传到存储端，直接视为 'completed'。
-        // 这修复了 KV 最终一致性导致 status 回退的问题。
-        const recordHasSuccess = Boolean(recordStatus.uploadResult && recordStatus.uploadResult.success);
-        const manifestHasSuccess = Boolean(manifestChunk.uploadResult && manifestChunk.uploadResult.success);
-        if (recordHasSuccess || manifestHasSuccess) {
-            return {
-                ...recordStatus,
-                ...manifestChunk,
-                key: recordStatus.key,
-                index: recordStatus.index,
-                status: 'completed',
-                uploadResult: recordStatus.uploadResult || manifestChunk.uploadResult,
-                error: null,
-                hasData: false,
-                isTimeout: false
-            };
-        }
-
-        const manifestStatus = manifestChunk.status || recordStatus.status;
-        // chunk record 是按分片独立写入的（无并发覆盖问题），比 manifest 更可靠。
-        // 当 record 已是 'completed'（终态）时，不应被 manifest 中过时的非 'completed'
-        // 状态覆盖——后者可能因 waitUntil 延迟写入或 manifest 并发读写丢失而被回退为 'uploading'。
-        const recordCompleted = recordStatus.status === 'completed';
-        const shouldPreferManifest = manifestStatus === 'completed'
-            || ['missing', 'error', 'unknown'].includes(recordStatus.status)
-            || (!recordCompleted && Number(manifestChunk.updatedAt || 0) >= Number(recordStatus.uploadTime || recordStatus.uploadStartTime || 0));
-
-        if (!shouldPreferManifest) {
-            return recordStatus;
-        }
-
-        return {
-            ...recordStatus,
-            ...manifestChunk,
-            key: recordStatus.key,
-            index: recordStatus.index,
-            status: manifestStatus,
-            uploadResult: manifestChunk.uploadResult || recordStatus.uploadResult,
-            error: manifestChunk.error || recordStatus.error,
-            hasData: manifestStatus === 'completed' ? false : Boolean(manifestChunk.hasData || recordStatus.hasData),
-            isTimeout: manifestStatus === 'timeout'
-        };
-    });
-
-    mergedStatuses.sort((a, b) => a.index - b.index);
-    return mergedStatuses;
+    return mergeChunkUploadStatuses(recordStatuses, manifest?.chunks || {});
 }
 
 

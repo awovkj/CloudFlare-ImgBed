@@ -62,8 +62,8 @@ export async function onRequest(context) {
 
 async function getApiHeaders(env) {
     const othersConfig = await fetchOthersConfig(env);
-    let token = othersConfig.webDAV.internalToken;
-    let tokenId = othersConfig.webDAV.internalTokenId;
+    let token = othersConfig.webDAV?.internalToken;
+    let tokenId = othersConfig.webDAV?.internalTokenId;
 
     const db = getDatabase(env);
 
@@ -112,15 +112,23 @@ async function getApiHeaders(env) {
     };
 }
 
-async function checkAuth(request, env) {
+export async function checkAuth(request, env) {
     const othersConfig = await fetchOthersConfig(env);
+    const webDAV = othersConfig.webDAV || {};
 
-    const enabled = othersConfig.webDAV.enabled;
+    const enabled = webDAV.enabled;
     if (!enabled) return new Response('WebDAV is disabled', { status: 403 }); // WebDAV disabled
 
-    const davUser = othersConfig.webDAV.username;
-    const davPass = othersConfig.webDAV.password;
-    if (!davUser || !davPass) return null; // No auth required
+    const davUser = webDAV.username;
+    const davPass = webDAV.password;
+    const usernameConfigured = typeof davUser === 'string' && davUser.trim() !== '';
+    const passwordConfigured = typeof davPass === 'string' && davPass.trim() !== '';
+    if (!usernameConfigured || !passwordConfigured) {
+        return new Response('WebDAV authentication is not configured', {
+            status: 503,
+            headers: { 'Cache-Control': 'no-store' },
+        });
+    }
 
     const authHeader = request.headers.get('Authorization');
     if (!authHeader) {
@@ -154,6 +162,23 @@ async function checkAuth(request, env) {
     }
 
     return null;
+}
+
+function hasStoredValue(record) {
+    return Boolean(record) && record.value !== null && record.value !== undefined;
+}
+
+async function inspectDavResource(db, resourcePath) {
+    const exactRecord = await db.getWithMetadata(resourcePath);
+    const listed = await db.list({ prefix: `${resourcePath}/`, limit: 1 });
+    if (!listed || !Array.isArray(listed.keys)) {
+        throw new Error('Database list operation failed');
+    }
+    const hasChildren = listed.keys.length > 0;
+    return {
+        exists: hasStoredValue(exactRecord) || hasChildren,
+        hasChildren,
+    };
 }
 
 // --- WEBDAV METHOD HANDLERS ---
@@ -396,23 +421,40 @@ async function handleMove(request, env, context) {
         return new Response('Invalid source or destination path', { status: 400 });
     }
 
+    const normalizedSource = cleanSource.replace(/^\/+|\/+$/g, '');
+    const normalizedDest = cleanDest.replace(/^\/+|\/+$/g, '');
+
     const overwrite = request.headers.get('Overwrite') !== 'F';
 
     try {
         const db = getDatabase(env);
 
-        // 检查源路径是否为目录
-        let isFolder = cleanSource.endsWith('/');
-        let lookupSource = isFolder ? cleanSource.slice(0, -1) : cleanSource;
-
-        if (!isFolder) {
-            const listResponse = await db.list({ prefix: lookupSource + '/', limit: 1 });
-            if (listResponse.keys && listResponse.keys.length > 0) {
-                isFolder = true;
+        if (normalizedSource === normalizedDest) {
+            const sourceState = await inspectDavResource(db, normalizedSource);
+            if (!sourceState.exists) {
+                return new Response('Not Found', { status: 404 });
             }
+            return new Response(null, { status: 204 });
         }
 
+        const sourceState = await inspectDavResource(db, normalizedSource);
+        if (!sourceState.exists) {
+            return new Response('Not Found', { status: 404 });
+        }
+
+        // 检查源路径是否为目录
+        let isFolder = cleanSource.endsWith('/') || sourceState.hasChildren;
+        let lookupSource = isFolder ? cleanSource.slice(0, -1) : cleanSource;
+
         let lookupDest = cleanDest.endsWith('/') ? cleanDest.slice(0, -1) : cleanDest;
+
+        if (normalizedSource.startsWith(`${normalizedDest}/`)) {
+            return new Response('Cannot move a resource into its own ancestor', { status: 409 });
+        }
+
+        if (isFolder && (lookupDest === lookupSource || lookupDest.startsWith(`${lookupSource}/`))) {
+            return new Response('Cannot move a collection into itself or its descendants', { status: 409 });
+        }
 
         // 处理覆盖逻辑：如果目标存在且允许覆盖，先将其删除
         let destExisted = false;

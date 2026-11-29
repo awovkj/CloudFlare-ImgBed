@@ -3,6 +3,7 @@ import { verifyPassword, rehashIfNeeded } from "../../utils/auth/passwordHash.js
 import { createSession } from "../../utils/auth/sessionManager.js";
 import { getDatabase } from "../../utils/databaseAdapter.js";
 import { isRequestBodyTooLargeError, createRequestBodyTooLargeResponse } from '../../utils/requestLimits.js';
+import { getAdminCredentialState } from '../../utils/auth/adminCredentials.js';
 
 export async function onRequestPost(context) {
     const { request, env } = context;
@@ -29,12 +30,21 @@ export async function onRequestPost(context) {
             headers: { 'Content-Type': 'application/json' },
         });
     }
-    const adminUsername = securityConfig.auth.admin.adminUsername;
-    const adminPassword = securityConfig.auth.admin.adminPassword;
+    const {
+        adminUsername,
+        adminPassword,
+        usernameConfigured,
+        passwordConfigured,
+        adminConfigured,
+        adminMisconfigured,
+    } = getAdminCredentialState(securityConfig);
 
-    const usernameConfigured = !!(adminUsername && adminUsername.trim());
-    const passwordConfigured = !!(adminPassword && adminPassword.trim());
-    const adminConfigured = usernameConfigured || passwordConfigured;
+    if (adminMisconfigured) {
+        return new Response(JSON.stringify({ error: 'Admin authentication is misconfigured' }), {
+            status: 503,
+            headers: { 'Content-Type': 'application/json' },
+        });
+    }
 
     // 管理员未配置，无需认证，直接创建会话
     if (!adminConfigured) {

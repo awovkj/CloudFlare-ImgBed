@@ -3,7 +3,10 @@ import {
     getIndexInfo, getIndexStorageStats
 } from '../../utils/indexManager.js';
 import { getDatabase } from '../../utils/databaseAdapter.js';
-import { createMetadataViewContext, serializeFileRecordForManagement } from '../../utils/metadata/metadataView.js';
+import {
+    createMetadataViewContext,
+    serializeFileRecordsForManagement
+} from '../../utils/metadata/metadataView.js';
 import { createServerErrorResponse } from '../../utils/response.js';
 import { getIndexDb } from '../../utils/indexSql.js';
 import { getWorkerIndexRebuildState } from '../../utils/indexWorkerRebuild.js';
@@ -243,8 +246,11 @@ export async function onRequest(context) {
         const metadataViewContext = await createMetadataViewContext(db, context.env);
 
         // 转换文件格式
-        const compatibleFiles = await Promise.all(
-            result.files.map(file => serializeFileRecordForManagement(db, context.env, file, metadataViewContext))
+        const compatibleFiles = await serializeFileRecordsForManagement(
+            db,
+            context.env,
+            result.files,
+            metadataViewContext
         );
 
         return new Response(JSON.stringify({
@@ -397,10 +403,11 @@ async function getAllFileRecords(env, options = {}) {
         let serializedRecords = [];
         if (pagedRecords.length > 0) {
             const metadataViewContext = await createMetadataViewContext(db, env);
-            serializedRecords = await Promise.all(
-                pagedRecords.map(item =>
-                    serializeFileRecordForManagement(db, env, item, metadataViewContext)
-                )
+            serializedRecords = await serializeFileRecordsForManagement(
+                db,
+                env,
+                pagedRecords,
+                metadataViewContext
             );
         }
 

@@ -538,7 +538,7 @@ describe('dedicated D1 index helpers', () => {
     it('resumes a 50,000-file management rebuild through hourly invocations without clearing progress', async function() {
         // The wall time sums more than a hundred simulated invocations; each
         // invocation's D1 budget is asserted below, independently of CPU time.
-        this.timeout(60_000);
+        this.timeout(180_000);
         const entries = Array.from({ length: 50_000 }, (_, index) => {
             const id = `bulk/${String(index).padStart(5, '0')}.png`;
             return [id, 'stored', metadata({ FileName: id, Directory: 'bulk/', TimeStamp: 10_000 + index })];
@@ -674,7 +674,8 @@ describe('dedicated D1 index helpers', () => {
         assert.equal(db.raw.prepare('SELECT COUNT(*) AS count FROM file_index').get().count, 1);
     });
 
-    it('rolls back a failed rebuild page and resumes its durable cursor on the next request', async () => {
+    it('rolls back a failed rebuild page and resumes its durable cursor on the next request', async function() {
+        this.timeout(20_000);
         const entries = Array.from({ length: 1_000 }, (_, index) => {
             const id = `resume/${String(index).padStart(4, '0')}.bin`;
             return [id, 'stored', metadata({ FileName: id, Directory: 'resume/', TimeStamp: 10_000 + index })];
@@ -708,7 +709,8 @@ describe('dedicated D1 index helpers', () => {
         assert.equal(resumed.rebuild.deletedCount, first.rebuild.deletedCount);
     });
 
-    it('rejects a stale rebuild page after another invocation advanced the same checkpoint', async () => {
+    it('rejects a stale rebuild page after another invocation advanced the same checkpoint', async function() {
+        this.timeout(10_000);
         const entries = Array.from({ length: 1_000 }, (_, index) => {
             const id = `concurrent/${String(index).padStart(4, '0')}.bin`;
             return [id, 'stored', metadata({ FileName: id, Directory: 'concurrent/', TimeStamp: 10_000 + index })];

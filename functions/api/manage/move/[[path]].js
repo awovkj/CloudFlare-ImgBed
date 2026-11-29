@@ -12,6 +12,40 @@ import {
 import { cleanPersistedMetadata } from "../../../utils/metadata/metadataSecurity.js";
 import { MAX_MANAGE_LIST_COUNT } from '../list.js';
 
+function normalizeFolderPath(path) {
+    return String(path || '').replace(/^\/+|\/+$/g, '');
+}
+
+function getParentFolder(path) {
+    const separator = path.lastIndexOf('/');
+    return separator === -1 ? '' : path.slice(0, separator);
+}
+
+function isSameOrDescendantFolder(path, folder) {
+    return path === folder || path.startsWith(`${folder}/`);
+}
+
+function requestError(message, status) {
+    const error = new Error(message);
+    error.statusCode = status;
+    return error;
+}
+
+function hasStoredValue(record) {
+    return Boolean(record) && record.value !== null && record.value !== undefined;
+}
+
+async function folderExists(db, folderPath) {
+    const result = await db.list({
+        prefix: `${folderPath}/`,
+        limit: 1,
+    });
+    if (!result || !Array.isArray(result.keys)) {
+        throw new Error('Database list operation failed');
+    }
+    return result.keys.length > 0;
+}
+
 export async function onRequest(context) {
     const { request, env, params } = context;
 
@@ -24,24 +58,53 @@ export async function onRequest(context) {
     // 读取folder参数，判断是否为文件夹移动请求
     const folder = url.searchParams.get('folder');
     if (folder === 'true') {
+        const processedFiles = [];
+        const failedFiles = [];
         try {
             params.path = decodeURIComponent(params.path);
-            // 使用队列存储需要处理的文件夹
+            const folderPath = normalizeFolderPath(params.path.split(',').join('/'));
+            if (!folderPath) {
+                throw requestError('Source folder path is required', 400);
+            }
+
+            const db = getDatabase(env);
+
+            if (dist === getParentFolder(folderPath)) {
+                if (!await folderExists(db, folderPath)) {
+                    return new Response(JSON.stringify({
+                        success: false,
+                        error: 'Source folder not found'
+                    }), { status: 404 });
+                }
+                return new Response(JSON.stringify({
+                    success: true,
+                    processed: [],
+                    failed: []
+                }));
+            }
+
+            if (isSameOrDescendantFolder(dist, folderPath)) {
+                throw requestError('Cannot move a folder into itself or its descendants', 400);
+            }
+
+            if (!await folderExists(db, folderPath)) {
+                return new Response(JSON.stringify({
+                    success: false,
+                    error: 'Source folder not found'
+                }), { status: 404 });
+            }
+
             const folderQueue = [{
-                path: params.path.split(',').join('/'),
+                path: folderPath,
                 dist: dist
             }];
 
-            const processedFiles = [];
-            const failedFiles = [];
+            const plannedMoves = [];
 
             while (folderQueue.length > 0) {
                 const currentFolder = folderQueue.shift();
                 const curFolderName = currentFolder.path.split('/').pop();
 
-                // Collect one complete direct-file page set before mutating the
-                // folder. Offset pagination over a list that is being moved can
-                // skip records because each successful move removes its source.
                 const { files, directories } = await listCompleteFolder(
                     request,
                     url,
@@ -49,22 +112,18 @@ export async function onRequest(context) {
                 );
                 const folderDist = currentFolder.dist === '' ? curFolderName : `${currentFolder.dist}/${curFolderName}`;
 
-                // 处理当前文件夹下的所有文件
                 for (const file of files) {
                     const fileId = file.name;
                     const fileName = file.name.split('/').pop();
                     const newFileId = `${folderDist}/${fileName}`;
-                    const cdnUrl = `https://${url.hostname}/file/${fileId}`;
 
-                    const success = await moveFile(env, fileId, newFileId, cdnUrl, url);
-                    if (success) {
-                        processedFiles.push({ fileId: fileId, newFileId: newFileId });
-                    } else {
-                        failedFiles.push(fileId);
+                    if (fileId === newFileId) {
+                        continue;
                     }
+
+                    plannedMoves.push({ fileId, newFileId });
                 }
 
-                // 将子文件夹添加到队列
                 for (const dir of directories) {
                     folderQueue.push({
                         path: dir,
@@ -73,31 +132,48 @@ export async function onRequest(context) {
                 }
             }
 
+            for (const { fileId, newFileId } of plannedMoves) {
+                const cdnUrl = `https://${url.hostname}/file/${fileId}`;
+                const success = await moveFile(env, fileId, newFileId, cdnUrl, url);
+                if (success) {
+                    processedFiles.push({ fileId, newFileId });
+                } else {
+                    failedFiles.push(fileId);
+                }
+            }
+
             // 批量从索引中删除文件，添加新文件
-            if (processedFiles.length > 0) {
+            const indexMoves = processedFiles
+                .filter(file => file.fileId !== file.newFileId)
+                .map(file => ({
+                    originalFileId: file.fileId,
+                    newFileId: file.newFileId,
+                }));
+            if (indexMoves.length > 0) {
                 await requireIndexMutation(
-                    batchMoveFilesInIndex(context, processedFiles.map(file => {
-                        return {
-                            originalFileId: file.fileId,
-                            newFileId: file.newFileId,
-                        };
-                    })),
+                    batchMoveFilesInIndex(context, indexMoves),
                     `moving folder ${params.path}`
                 );
             }
 
-            // 返回处理结果
+            const success = failedFiles.length === 0;
             return new Response(JSON.stringify({
-                success: true,
+                success,
                 processed: processedFiles,
-                failed: failedFiles
-            }));
+                failed: failedFiles,
+                ...(success ? {} : {
+                    error: `Failed to move ${failedFiles.length} file(s)`
+                })
+            }), { status: success ? 200 : 500 });
 
         } catch (e) {
+            const status = Number.isInteger(e?.statusCode) ? e.statusCode : 500;
             return new Response(JSON.stringify({
                 success: false,
-                error: e.message
-            }), { status: 400 });
+                error: e.message,
+                processed: processedFiles,
+                failed: failedFiles
+            }), { status });
         }
     }
 
@@ -109,6 +185,22 @@ export async function onRequest(context) {
         const fileKey = fileId.split('/').pop();
         const newFileId = dist === '' ? fileKey : `${dist}/${fileKey}`;
         const cdnUrl = `https://${url.hostname}/file/${fileId}`;
+
+        if (fileId === newFileId) {
+            const db = getDatabase(env);
+            const current = await db.getWithMetadata(fileId);
+            if (!hasStoredValue(current)) {
+                return new Response(JSON.stringify({
+                    success: false,
+                    error: 'Source file not found'
+                }), { status: 404 });
+            }
+            return new Response(JSON.stringify({
+                success: true,
+                fileId: fileId,
+                newFileId: newFileId
+            }));
+        }
 
         const success = await moveFile(env, fileId, newFileId, cdnUrl, url);
         if (!success) {
@@ -173,10 +265,17 @@ export async function listCompleteFolder(request, url, dir) {
 // 移动单个文件的核心函数
 async function moveFile(env, fileId, newFileId, cdnUrl, url) {
     try {
+        if (fileId === newFileId) {
+            return true;
+        }
+
         const db = getDatabase(env);
 
         // 读取图片信息
         const img = await db.getWithMetadata(fileId);
+        if (!hasStoredValue(img)) {
+            throw new Error('Source file not found');
+        }
 
         // 目标位置已存在文件时拒绝，避免静默覆盖导致数据丢失（与 rename 行为一致）
         if (fileId !== newFileId) {

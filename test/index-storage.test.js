@@ -177,6 +177,66 @@ describe('staged KV index storage', () => {
         assert.deepEqual(loaded.files.map(file => file.id), [newestId, oldestId]);
     });
 
+    it('sanitizes an incrementally written bucket without rewriting untouched buckets', async () => {
+        const { kv, pending, context } = createContext();
+        const [firstId, secondId] = twoFileIdsInDifferentBuckets();
+        assert.equal(await saveChunkedIndex(context, {
+            files: [
+                { id: firstId, metadata: metadata('first.jpg', 100) },
+                { id: secondId, metadata: metadata('second.jpg', 200) },
+            ],
+            lastUpdated: 200,
+            totalCount: 2,
+            lastOperationId: null,
+        }), true);
+        await Promise.all(pending);
+
+        const initialMetadata = JSON.parse(kv.values.get(META_KEY));
+        const secondBucketKey = initialMetadata.bucketKeys[String(getBucketId(secondId))];
+        const secondBucketValue = kv.values.get(secondBucketKey);
+
+        assert.equal(await saveChunkedIndex(context, {
+            files: [
+                {
+                    id: firstId,
+                    metadata: {
+                        ...metadata('first-updated.jpg', 300),
+                        S3SecretAccessKey: 'must-not-persist',
+                        HfRepo: 'config-derived',
+                        HfObjectRepo: 'immutable-object-repo',
+                        HfObjectPrivate: true,
+                    },
+                },
+                { id: secondId, metadata: metadata('second.jpg', 200) },
+            ],
+            lastUpdated: 300,
+            totalCount: 2,
+            lastOperationId: null,
+        }, {
+            dirtyFileIds: [firstId],
+        }), true);
+
+        const updatedMetadata = JSON.parse(kv.values.get(META_KEY));
+        assert.equal(
+            updatedMetadata.bucketKeys[String(getBucketId(secondId))],
+            secondBucketKey,
+        );
+        assert.equal(kv.values.get(secondBucketKey), secondBucketValue);
+
+        const firstBucketKey = updatedMetadata.bucketKeys[String(getBucketId(firstId))];
+        const firstBucket = JSON.parse(kv.values.get(firstBucketKey));
+        assert.equal(firstBucket[0].metadata.S3SecretAccessKey, undefined);
+        assert.equal(firstBucket[0].metadata.HfRepo, undefined);
+        assert.equal(firstBucket[0].metadata.HfObjectRepo, 'immutable-object-repo');
+        assert.equal(firstBucket[0].metadata.HfObjectPrivate, true);
+
+        const loaded = await loadChunkedIndex(context);
+        assert.deepEqual(
+            loaded.files.map(file => file.metadata.FileName),
+            ['first-updated.jpg', 'second.jpg'],
+        );
+    });
+
     it('rejects a v3 bucket whose map id is inconsistent with its key', async () => {
         const { kv, context } = createContext();
         setVersionedMetadata(kv, {

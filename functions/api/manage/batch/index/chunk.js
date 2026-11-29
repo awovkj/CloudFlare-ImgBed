@@ -6,6 +6,7 @@
  */
 
 import { getDatabase } from '../../../../utils/databaseAdapter.js';
+import { cleanPersistedMetadata } from '../../../../utils/metadata/metadataSecurity.js';
 
 // CORS 跨域响应头
 const corsHeaders = {
@@ -324,6 +325,14 @@ export async function onRequestPost(context) {
       return errorResponse('Checksum mismatch', 400, 'The provided checksum does not match the data');
     }
 
+    const cleanedData = sanitizedData.map(record => ({
+      id: record.id,
+      metadata: cleanPersistedMetadata(record.metadata) || {},
+    }));
+    const storedChecksum = isFallback
+      ? calculateFallbackChecksum(cleanedData)
+      : await calculateChecksum(cleanedData);
+
     // 6. 获取数据库实例
     const db = getDatabase(env);
 
@@ -334,10 +343,10 @@ export async function onRequestPost(context) {
     const chunkData = {
       chunkId,
       sessionId,
-      data: sanitizedData,
-      checksum: calculatedChecksum,
+      data: cleanedData,
+      checksum: storedChecksum,
       storedAt: Date.now(),
-      recordCount: sanitizedData.length,
+      recordCount: cleanedData.length,
     };
 
     await db.put(chunkKey, JSON.stringify(chunkData));

@@ -8,6 +8,7 @@ import { validateApiToken } from './tokenValidator.js';
 import { getDatabase } from '../databaseAdapter.js';
 import { verifyPassword } from './passwordHash.js';
 import { validateSession } from './sessionManager.js';
+import { getAdminCredentialState } from './adminCredentials.js';
 
 /**
  * 认证范围常量
@@ -31,9 +32,13 @@ const UNAUTHORIZED = { authorized: false, authType: null };
  * @returns {Promise<{authorized: boolean, authType: string|null}|null>}
  *          认证通过返回结果，未通过返回 null（交给调用方继续）
  */
-async function checkAdmin({ env, request, adminConfigured }) {
+async function checkAdmin({ env, request, adminConfigured, adminMisconfigured, allowOpenAdmin = true }) {
+    if (adminMisconfigured) {
+        return null;
+    }
+
     if (!adminConfigured) {
-        return AUTHORIZED('admin'); // 未配置管理员认证，视为管理员身份放行
+        return allowOpenAdmin ? AUTHORIZED('admin') : null; // 未配置管理员认证，视为管理员身份放行
     }
 
     const session = await validateSession(env, request, 'admin');
@@ -88,6 +93,7 @@ async function checkUser({ env, request, url, authCodeConfigured, userAuthCode }
  * @param {URL} [options.url] - 请求URL（authCode 提取需要）
  * @param {string|null} [options.requiredPermission] - API Token 所需权限
  * @param {'admin'|'user'|'either'} [options.authScope='either'] - 认证范围
+ * @param {boolean} [options.allowOpenAdmin=true] - 未配置管理员时是否放行
  * @returns {Promise<{authorized: boolean, authType: 'admin'|'user'|null}>}
  */
 export async function authenticate({
@@ -96,15 +102,18 @@ export async function authenticate({
     url = null,
     requiredPermission = null,
     authScope = AUTH_SCOPE.EITHER,
+    allowOpenAdmin = true,
 }) {
     // 读取安全配置
     const securityConfig = await fetchSecurityConfig(env);
-    const adminUsername = securityConfig.auth.admin.adminUsername;
-    const adminPassword = securityConfig.auth.admin.adminPassword;
     const userAuthCode = securityConfig.auth.user.authCode;
 
-    const adminConfigured = !!(adminUsername && adminUsername.trim()) || !!(adminPassword && adminPassword.trim());
+    const { adminConfigured, adminMisconfigured } = getAdminCredentialState(securityConfig);
     const authCodeConfigured = !!(userAuthCode && userAuthCode.trim());
+
+    if (authScope === AUTH_SCOPE.ADMIN && adminMisconfigured) {
+        return UNAUTHORIZED;
+    }
 
     // --- API Token 验证（公共层，所有 scope 通用） ---
     const db = getDatabase(env);
@@ -114,7 +123,7 @@ export async function authenticate({
     }
 
     // --- 会话/凭据验证 ---
-    const adminCtx = { env, request, adminConfigured };
+    const adminCtx = { env, request, adminConfigured, adminMisconfigured, allowOpenAdmin };
     const userCtx = { env, request, url, authCodeConfigured, userAuthCode };
 
     if (authScope === AUTH_SCOPE.ADMIN) {

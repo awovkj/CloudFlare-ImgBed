@@ -1,5 +1,6 @@
 import { validateAnySession } from "../../utils/auth/sessionManager.js";
 import { fetchSecurityConfig } from "../../utils/sysConfig.js";
+import { getAdminCredentialState } from "../../utils/auth/adminCredentials.js";
 
 /**
  * 会话检查接口
@@ -20,11 +21,19 @@ export async function onRequestGet(context) {
             headers: { 'Content-Type': 'application/json' },
         });
     }
-    const adminUsername = securityConfig.auth.admin.adminUsername;
-    const adminPassword = securityConfig.auth.admin.adminPassword;
     const userAuthCode = securityConfig.auth.user.authCode;
 
-    const adminRequired = !!(adminUsername && adminUsername.trim()) || !!(adminPassword && adminPassword.trim());
+    const { adminConfigured, adminMisconfigured } = getAdminCredentialState(securityConfig);
+    if (adminMisconfigured) {
+        return new Response(JSON.stringify({
+            error: 'Admin authentication is misconfigured',
+        }), {
+            status: 503,
+            headers: { 'Content-Type': 'application/json' },
+        });
+    }
+
+    const adminRequired = adminConfigured;
     const userRequired = !!(userAuthCode && userAuthCode.trim());
 
     // 检查会话

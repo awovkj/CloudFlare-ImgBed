@@ -4,6 +4,8 @@ import { createSession } from "../../utils/auth/sessionManager.js";
 import { getDatabase } from "../../utils/databaseAdapter.js";
 import { isRequestBodyTooLargeError, createRequestBodyTooLargeResponse } from '../../utils/requestLimits.js';
 
+const noStore = { 'Cache-Control': 'no-store' };
+
 export async function onRequestPost(context) {
     const { request, env } = context;
 
@@ -12,10 +14,10 @@ export async function onRequestPost(context) {
         jsonRequest = await request.json();
     } catch (error) {
         if (isRequestBodyTooLargeError(error)) return createRequestBodyTooLargeResponse();
-        return new Response('Invalid request body', { status: 400, headers: { 'Cache-Control': 'no-store' } });
+        return new Response('Invalid request body', { status: 400, headers: noStore });
     }
     if (!jsonRequest || typeof jsonRequest !== 'object' || Array.isArray(jsonRequest)) {
-        return new Response('Invalid request body', { status: 400, headers: { 'Cache-Control': 'no-store' } });
+        return new Response('Invalid request body', { status: 400, headers: noStore });
     }
     const authCode = jsonRequest.authCode;
 
@@ -25,7 +27,7 @@ export async function onRequestPost(context) {
         securityConfig = await fetchSecurityConfig(env, { throwOnError: true });
     } catch (error) {
         console.error('User login blocked because security config could not be loaded:', error);
-        return new Response('Security config unavailable', { status: 503 });
+        return new Response('Security config unavailable', { status: 503, headers: noStore });
     }
     const rightAuthCode = securityConfig.auth.user.authCode;
 
@@ -33,7 +35,7 @@ export async function onRequestPost(context) {
     if (rightAuthCode !== undefined && rightAuthCode !== '') {
         const isValid = await verifyPassword(authCode, rightAuthCode);
         if (!isValid) {
-            return new Response('Unauthorized', { status: 401 });
+            return new Response('Unauthorized', { status: 401, headers: noStore });
         }
 
         // 登录成功后，自动升级旧版哈希为 PBKDF2
@@ -46,6 +48,7 @@ export async function onRequestPost(context) {
     return new Response('Login success', {
         status: 200,
         headers: {
+            ...noStore,
             'Set-Cookie': cookie,
         },
     });

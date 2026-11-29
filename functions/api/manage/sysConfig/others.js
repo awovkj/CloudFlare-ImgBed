@@ -23,10 +23,16 @@ function sanitizeManagementSettings(settings) {
     directoryList.passwordConfigured = dirPasswordConfigured;
     sanitized.directoryList = directoryList;
 
-    // WebDAV internal token 不下发到前端
+    // WebDAV internal token 与密码不下发到前端
     if (sanitized.webDAV) {
-        delete sanitized.webDAV.internalToken;
-        delete sanitized.webDAV.internalTokenId;
+        const webDAV = sanitized.webDAV;
+        const webDAVPasswordConfigured = Boolean(webDAV.password);
+        delete webDAV.password;
+        delete webDAV.clearPassword;
+        delete webDAV.internalToken;
+        delete webDAV.internalTokenId;
+        webDAV.passwordConfigured = webDAVPasswordConfigured;
+        sanitized.webDAV = webDAV;
     }
 
     return sanitized;
@@ -64,6 +70,7 @@ export async function onRequest(context) {
         const oldMusicPlayer = settings.musicPlayer || {}
         const oldPasswordHash = settings.musicPlayer?.passwordHash
         const oldWebDAV = settings.webDAV || {}
+        const newWebDAV = body.webDAV || {}
         let musicPasswordChanged = false
         const newDirectoryList = body.directoryList || {}
         const oldDirectoryList = settings.directoryList || {}
@@ -71,17 +78,37 @@ export async function onRequest(context) {
         Object.assign(settings, body)
 
         // WebDAV internal token 管理：token 不经前端往返，从旧配置继承并按开关维护生命周期
+        const suppliedWebDAVPassword = typeof newWebDAV.password === 'string'
+            ? newWebDAV.password
+            : ''
         settings.webDAV = {
-            ...(body.webDAV || {}),
+            ...oldWebDAV,
+            ...newWebDAV,
+            password: suppliedWebDAVPassword || oldWebDAV.password || '',
             internalToken: oldWebDAV.internalToken || '',
             internalTokenId: oldWebDAV.internalTokenId || '',
+        }
+        delete settings.webDAV.passwordConfigured
+        delete settings.webDAV.clearPassword
+        if (settings.webDAV.enabled && (
+            !String(settings.webDAV.username || '').trim() ||
+            !String(settings.webDAV.password || '').trim()
+        )) {
+            return new Response(JSON.stringify({
+                error: 'WebDAV requires both username and password when enabled.',
+            }), {
+                status: 400,
+                headers: {
+                    'content-type': 'application/json',
+                },
+            })
         }
         if (settings.webDAV.enabled && !settings.webDAV.internalToken) {
             // 启用 WebDAV 且没有 token，创建一个 internal 类型的 API Token
             const tokenResult = await createApiToken(
                 db,
                 'WebDAV Internal Token',
-                ['list', 'upload', 'delete'],
+                ['list', 'upload', 'delete', 'admin'],
                 'system',
                 null,   // 不过期
                 false,  // 不自动删除

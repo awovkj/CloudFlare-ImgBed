@@ -50,3 +50,132 @@ export interface CorsOptions {
     request?: Request;
     env?: CorsConfiguration;
 }
+
+export type IndexOperationType =
+    | 'add'
+    | 'remove'
+    | 'move'
+    | 'batch_add'
+    | 'batch_remove'
+    | 'batch_move';
+
+export interface IndexFileMetadata {
+    TimeStamp?: number | string;
+    [key: string]: unknown;
+}
+
+export interface IndexFileRecord {
+    id: string;
+    metadata: IndexFileMetadata;
+}
+
+export interface IndexPageOptions {
+    start?: number | string;
+    count?: number | string;
+    countOnly?: boolean;
+}
+
+type FilterValues = string | string[];
+
+export interface IndexFilterOptions extends IndexPageOptions {
+    directory?: string;
+    includeSubdirFiles?: boolean;
+    search?: string;
+    channel?: FilterValues;
+    channelName?: FilterValues;
+    listType?: FilterValues;
+    accessStatus?: FilterValues;
+    label?: FilterValues;
+    fileType?: FilterValues;
+    mimeContains?: FilterValues;
+    includeTags?: FilterValues;
+    excludeTags?: FilterValues;
+    orientation?: string;
+}
+
+export interface IndexPageSide {
+    files?: IndexFileRecord[];
+    directories?: string[];
+    totalCount: number;
+    directFileCount?: number;
+    indexLastUpdated?: number;
+}
+
+export interface IndexMemory {
+    files: IndexFileRecord[];
+    [key: string]: unknown;
+}
+
+export interface AddIndexOperationData {
+    fileId: string;
+    metadata?: IndexFileMetadata | null;
+}
+
+export interface RemoveIndexOperationData {
+    fileId: string;
+}
+
+export interface MoveIndexOperationData {
+    originalFileId: string;
+    newFileId: string;
+    metadata?: IndexFileMetadata | null;
+}
+
+export interface BatchAddFileInput {
+    fileId: string;
+    metadata?: IndexFileMetadata | null;
+}
+
+export interface BatchAddIndexOperationData {
+    files: BatchAddFileInput[];
+    options?: {
+        skipExisting?: boolean;
+    };
+}
+
+export interface BatchRemoveIndexOperationData {
+    fileIds: string[];
+}
+
+export interface BatchMoveIndexOperationData {
+    operations: MoveIndexOperationData[];
+}
+
+export type IndexMemoryOperationResult =
+    | { added: boolean; updated: boolean }
+    | { addedCount: number; updatedCount: number }
+    | boolean
+    | number
+    | null;
+
+export interface UploadResult {
+    success?: boolean;
+    error?: string;
+    [key: string]: unknown;
+}
+
+export interface ChunkUploadStatus {
+    index: number;
+    key?: string;
+    status: string;
+    uploadResult?: UploadResult | null;
+    error?: string | null;
+    hasData?: boolean;
+    isTimeout?: boolean;
+    [key: string]: unknown;
+}
+
+export interface ChunkManifestState {
+    index?: number;
+    status?: string;
+    uploadResult?: UploadResult | null;
+    error?: string | null;
+    hasData?: boolean;
+    isTimeout?: boolean;
+    updatedAt?: number;
+    [key: string]: unknown;
+}
+
+export interface ChunkManifestStateMap {
+    [index: string]: ChunkManifestState;
+}

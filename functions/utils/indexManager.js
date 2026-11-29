@@ -40,7 +40,19 @@
 import { getDatabase, checkDatabaseConfig } from './databaseAdapter.js';
 import { getD1BindingIdentity, getD1QueryBudget, isD1QueryBudgetError, withD1QueryBudget } from './d1QueryBudget.js';
 import { getIndexCoverage } from './indexMode.js';
-import { cleanPersistedMetadata } from './metadata/metadataSecurity.js';
+import {
+    applyAddOperation,
+    applyBatchAddOperation,
+    applyBatchMoveOperation,
+    applyBatchRemoveOperation,
+    applyIndexOperationToMemory,
+    applyMoveOperation,
+    applyRemoveOperation,
+} from './indexMemory.js';
+import {
+    cleanPersistedMetadata,
+    requiresPersistedMetadataCleanup,
+} from './metadata/metadataSecurity.js';
 import {
     applyIndexOperationsWithReceipts,
     assertIndexMutationRevision,
@@ -2118,202 +2130,6 @@ async function recordOperation(context, type, data) {
 }
 
 /**
- * 应用添加操作
- * @param {Object} index - 索引对象
- * @param {Object} data - 操作数据
- */
-function applyAddOperation(index, data) {
-    const { fileId, metadata } = data;
-    
-    // 检查文件是否已存在
-    const existingIndex = index.files.findIndex(file => file.id === fileId);
-    
-    const fileItem = {
-        id: fileId,
-        metadata: cleanPersistedMetadata(metadata) || {}
-    };
-    
-    if (existingIndex !== -1) {
-        // 更新现有文件
-        index.files[existingIndex] = fileItem;
-        return { added: false, updated: true };
-    } else {
-        // 添加新文件
-        insertFileInOrder(index.files, fileItem);
-        return { added: true, updated: false };
-    }
-}
-
-/**
- * 应用删除操作
- * @param {Object} index - 索引对象
- * @param {Object} data - 操作数据
- */
-function applyRemoveOperation(index, data) {
-    const { fileId } = data;
-    const initialLength = index.files.length;
-    index.files = index.files.filter(file => file.id !== fileId);
-    return index.files.length < initialLength;
-}
-
-/**
- * 应用移动操作
- * @param {Object} index - 索引对象
- * @param {Object} data - 操作数据
- */
-function applyMoveOperation(index, data) {
-    const { originalFileId, newFileId, metadata } = data;
-    
-    const originalIndex = index.files.findIndex(file => file.id === originalFileId);
-    if (originalIndex === -1) {
-        return false; // 原文件不存在
-    }
-    
-    // 更新文件ID和元数据
-    index.files[originalIndex] = {
-        id: newFileId,
-        metadata: cleanPersistedMetadata(metadata) || index.files[originalIndex].metadata
-    };
-    
-    return true;
-}
-
-/**
- * 应用批量添加操作
- * @param {Object} index - 索引对象
- * @param {Object} data - 操作数据
- */
-function applyBatchAddOperation(index, data) {
-    const { files, options } = data;
-    const { skipExisting = false } = options || {};
-
-    let addedCount = 0;
-    let updatedCount = 0;
-
-    // 创建现有文件 ID 的映射以提高查找效率
-    const existingFilesMap = new Map();
-    index.files.forEach((file, idx) => {
-        existingFilesMap.set(file.id, idx);
-    });
-
-    // 分离更新和新增操作，将新增文件收集后批量处理，避免 O(n²) 复杂度
-    const filesToAdd = [];
-
-    for (const fileData of files) {
-        const { fileId, metadata } = fileData;
-        const fileItem = {
-            id: fileId,
-            metadata: cleanPersistedMetadata(metadata) || {}
-        };
-
-        const existingIndex = existingFilesMap.get(fileId);
-
-        if (existingIndex !== undefined) {
-            if (!skipExisting) {
-                // 直接更新现有文件，不需要重建 Map
-                index.files[existingIndex] = fileItem;
-                updatedCount++;
-            }
-        } else {
-            // 收集新增文件，延迟插入
-            filesToAdd.push(fileItem);
-        }
-    }
-
-    // 批量插入新文件：排序后与现有有序数组单次归并，避免逐条 splice 的 O(k·n)
-    if (filesToAdd.length > 0) {
-        // 与 insertFileInOrder 一致：按时间戳降序，时间戳相同时新文件排在前面
-        filesToAdd.sort((a, b) => (b.metadata.TimeStamp || 0) - (a.metadata.TimeStamp || 0));
-        const existing = index.files;
-        const merged = new Array(existing.length + filesToAdd.length);
-        let i = 0, j = 0, k = 0;
-        while (i < existing.length && j < filesToAdd.length) {
-            const existingTs = existing[i].metadata.TimeStamp || 0;
-            const newTs = filesToAdd[j].metadata.TimeStamp || 0;
-            merged[k++] = newTs >= existingTs ? filesToAdd[j++] : existing[i++];
-        }
-        while (i < existing.length) merged[k++] = existing[i++];
-        while (j < filesToAdd.length) merged[k++] = filesToAdd[j++];
-        index.files = merged;
-        addedCount = filesToAdd.length;
-    }
-
-    return { addedCount, updatedCount };
-}
-
-/**
- * 应用批量删除操作
- * @param {Object} index - 索引对象
- * @param {Object} data - 操作数据
- */
-function applyBatchRemoveOperation(index, data) {
-    const { fileIds } = data;
-    const fileIdSet = new Set(fileIds);
-    const initialLength = index.files.length;
-    
-    index.files = index.files.filter(file => !fileIdSet.has(file.id));
-    
-    return initialLength - index.files.length;
-}
-
-/**
- * 应用批量移动操作
- * @param {Object} index - 索引对象
- * @param {Object} data - 操作数据
- */
-function applyBatchMoveOperation(index, data) {
-    const { operations } = data;
-    let movedCount = 0;
-    
-    // 创建现有文件ID的映射以提高查找效率
-    const existingFilesMap = new Map();
-    index.files.forEach((file, idx) => {
-        existingFilesMap.set(file.id, idx);
-    });
-    
-    for (const operation of operations) {
-        const { originalFileId, newFileId, metadata } = operation;
-        
-        const originalIndex = existingFilesMap.get(originalFileId);
-        if (originalIndex !== undefined) {
-            // 更新映射
-            existingFilesMap.delete(originalFileId);
-            existingFilesMap.set(newFileId, originalIndex);
-            
-            // 更新文件信息
-            index.files[originalIndex] = {
-                id: newFileId,
-                metadata: cleanPersistedMetadata(metadata) || index.files[originalIndex].metadata
-            };
-            
-            movedCount++;
-        }
-    }
-    
-    return movedCount;
-}
-
-function applyIndexOperationToMemory(index, type, data) {
-    switch (type) {
-        case 'add':
-            return applyAddOperation(index, data);
-        case 'remove':
-            return applyRemoveOperation(index, data);
-        case 'move':
-            return applyMoveOperation(index, data);
-        case 'batch_add':
-            return applyBatchAddOperation(index, data);
-        case 'batch_remove':
-            return applyBatchRemoveOperation(index, data);
-        case 'batch_move':
-            return applyBatchMoveOperation(index, data);
-        default:
-            console.warn(`Unknown pending operation type: ${String(type)}`);
-            return null;
-    }
-}
-
-/**
  * 并发清理指定的原子操作记录
  * @param {Object} context - 上下文对象
  * @param {Array} operationIds - 要清理的操作ID数组
@@ -2709,45 +2525,6 @@ function sortDirectoryTree(nodes) {
 }
 
 /**
- * 将文件按时间戳倒序插入到已排序的数组中
- * @param {Array} sortedFiles - 已按时间戳倒序排序的文件数组
- * @param {Object} fileItem - 要插入的文件项
- */
-function insertFileInOrder(sortedFiles, fileItem) {
-    const fileTimestamp = fileItem.metadata.TimeStamp || 0;
-    
-    // 如果数组为空或新文件时间戳比第一个文件更新，直接插入到开头
-    if (sortedFiles.length === 0 || fileTimestamp >= (sortedFiles[0].metadata.TimeStamp || 0)) {
-        sortedFiles.unshift(fileItem);
-        return;
-    }
-    
-    // 如果新文件时间戳比最后一个文件更旧，直接添加到末尾
-    if (fileTimestamp <= (sortedFiles[sortedFiles.length - 1].metadata.TimeStamp || 0)) {
-        sortedFiles.push(fileItem);
-        return;
-    }
-    
-    // 使用二分查找找到正确的插入位置
-    let left = 0;
-    let right = sortedFiles.length;
-    
-    while (left < right) {
-        const mid = Math.floor((left + right) / 2);
-        const midTimestamp = sortedFiles[mid].metadata.TimeStamp || 0;
-        
-        if (fileTimestamp >= midTimestamp) {
-            right = mid;
-        } else {
-            left = mid + 1;
-        }
-    }
-    
-    // 在找到的位置插入文件
-    sortedFiles.splice(left, 0, fileItem);
-}
-
-/**
  * 并发控制工具函数 - 限制同时执行的Promise数量
  * @param {Array} tasks - 任务数组，每个任务是一个返回Promise的函数
  * @param {number} concurrency - 并发数量
@@ -2782,6 +2559,43 @@ async function promiseLimit(tasks, concurrency = BATCH_SIZE) {
 }
 
 /**
+ * Remove credentials and config snapshots before records reach a persistent
+ * KV bucket or the in-isolate index cache. Clean records keep their existing
+ * object identity so an incremental save does not clone every metadata field.
+ */
+function sanitizeIndexFileForStorage(file) {
+    const metadata = file?.metadata;
+    if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) {
+        return { ...file, metadata: {} };
+    }
+    if (!requiresPersistedMetadataCleanup(metadata)) {
+        return file;
+    }
+    return {
+        ...file,
+        metadata: cleanPersistedMetadata(metadata) || {},
+    };
+}
+
+function sanitizeIndexFilesForStorage(files) {
+    if (!Array.isArray(files)) {
+        return [];
+    }
+
+    let changed = false;
+    const sanitized = files.map(file => {
+        const next = sanitizeIndexFileForStorage(file);
+        if (next !== file) changed = true;
+        return next;
+    });
+    return changed ? sanitized : files;
+}
+
+function serializeIndexBucket(files) {
+    return JSON.stringify(files.map(sanitizeIndexFileForStorage));
+}
+
+/**
  * 保存分块索引到数据库
  * @param {Object} context - 上下文对象，包含 env
  * @param {Object} index - 完整的索引对象
@@ -2794,7 +2608,7 @@ export async function saveChunkedIndex(context, index, options = {}) {
     let metadataCommitted = false;
     
     try {
-        const files = index.files || [];
+        const files = Array.isArray(index.files) ? index.files : [];
         const dirtyFileIds = Array.isArray(options.dirtyFileIds)
             ? [...new Set(options.dirtyFileIds.filter(Boolean))]
             : null;
@@ -2820,8 +2634,11 @@ export async function saveChunkedIndex(context, index, options = {}) {
         // cross-isolate last-writer window.
         const requireFullWrite = !dirtyFileIds ||
             existingVersionedEntries === null;
+        const filesForWrite = requireFullWrite
+            ? sanitizeIndexFilesForStorage(files)
+            : files;
         const buckets = new Map();
-        for (const file of files) {
+        for (const file of filesForWrite) {
             const bucketId = getIndexBucketId(file.id);
             if (!buckets.has(bucketId)) buckets.set(bucketId, []);
             buckets.get(bucketId).push(file);
@@ -2850,7 +2667,7 @@ export async function saveChunkedIndex(context, index, options = {}) {
         const channelStats = {};
         let totalSizeMB = 0;
         
-        for (const file of files) {
+        for (const file of filesForWrite) {
             const channelName = file.metadata?.ChannelName;
             const fileSize = parseFloat(file.metadata?.FileSize) || 0;
             
@@ -2870,7 +2687,7 @@ export async function saveChunkedIndex(context, index, options = {}) {
             const bucketKey = bucketKeys[String(bucketId)];
             await db.put(
                 bucketKey,
-                JSON.stringify(buckets.get(bucketId))
+                serializeIndexBucket(buckets.get(bucketId))
             );
             stagedKeysWritten.push(bucketKey);
         }
@@ -2905,7 +2722,7 @@ export async function saveChunkedIndex(context, index, options = {}) {
         metadataCommitted = true;
 
         setIndexMemoryCache(env, {
-            files: files.slice(),
+            files: sanitizeIndexFilesForStorage(files).slice(),
             lastUpdated: index.lastUpdated,
             totalCount: index.totalCount,
             lastOperationId: index.lastOperationId,

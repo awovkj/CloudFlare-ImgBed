@@ -6,7 +6,8 @@
  */
 
 import { getDatabase } from '../../../utils/databaseAdapter.js';
-import { stripSensitiveMetadata } from '../../../utils/metadata/metadataSecurity.js';
+import { hasChatTextBody, isChatTransferRecord } from '../../../utils/chat.js';
+import { cleanPersistedMetadata, stripSensitiveMetadata } from '../../../utils/metadata/metadataSecurity.js';
 
 // CORS 跨域响应头
 const corsHeaders = {
@@ -27,6 +28,7 @@ function jsonResponse(data, status = 200) {
     status,
     headers: {
       'Content-Type': 'application/json',
+      'Cache-Control': 'no-store',
       ...corsHeaders,
     },
   });
@@ -99,7 +101,9 @@ export async function onRequestGet(context) {
     const listResult = await db.list(listOptions);
 
     // 检查响应格式
-    if (!listResult || !listResult.keys || !Array.isArray(listResult.keys)) {
+    if (!listResult || !Array.isArray(listResult.keys) ||
+        (listResult.list_complete === false && !listResult.cursor) ||
+        (cursor && listResult.cursor === cursor)) {
       return errorResponse('Database list operation failed', 500);
     }
 
@@ -125,23 +129,23 @@ export async function onRequestGet(context) {
       // 构建记录对象
       const record = {
         id: item.name,
-        metadata: stripSensitiveMetadata(item.metadata),
+        metadata: isChatTransferRecord(item.metadata)
+          ? cleanPersistedMetadata(item.metadata) : stripSensitiveMetadata(item.metadata),
       };
 
-      // 如果需要包含 value 且是分块文件，读取 value
-      if (includeValue && isChunkedFileNeedingValue(item.metadata)) {
-        try {
-          const value = await db.get(item.name);
-          if (value) {
-            record.value = value;
-          }
-        } catch (valueError) {
-          // 读取 value 失败时记录错误但继续处理
-          console.error(`Failed to read value for ${item.name}:`, valueError);
+      records.push(record);
+    }
+
+    if (includeValue) {
+      const withValue = records.filter(record => hasChatTextBody(record.metadata) || isChunkedFileNeedingValue(record.metadata));
+      if (withValue.length) {
+        const values = await db.getManyWithMetadata(withValue.map(record => record.id));
+        for (const record of withValue) {
+          const saved = values.get(record.id);
+          if (!saved?.value) return errorResponse(`Missing stored value for ${record.id}`, 503);
+          record.value = saved.value;
         }
       }
-
-      records.push(record);
     }
 
     // 构建响应

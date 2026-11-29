@@ -6,6 +6,7 @@ import { createSession } from '../functions/utils/auth/sessionManager.js';
 import * as fileTools from '../functions/file/fileTools.js';
 import { resolveContentType } from '../functions/utils/fileTypes.js';
 import { createServerErrorResponse } from '../functions/utils/response.js';
+import { invalidateSettingCache } from '../functions/utils/settingsCache.js';
 
 const bytes = new TextEncoder().encode('0123456789');
 const uploaded = new Date('2026-01-01T00:00:00Z');
@@ -288,6 +289,127 @@ describe('document file delivery', () => {
         assert.equal(response.status, 200);
         assert.match(response.headers.get('Cache-Control'), /no-store/);
         await response.arrayBuffer();
+    });
+
+    for (const partial of [
+        { label: 'username-only', adminUsername: 'fixture-admin', adminPassword: '' },
+        { label: 'password-only', adminUsername: '', adminPassword: 'fixture-password' },
+    ]) {
+        it(`fails closed for admin previews with a ${partial.label} configuration`, async () => {
+            const f = fixture({ metadata: { ListType: 'Block' } });
+            f.values.set('manage@sysConfig@security', JSON.stringify({
+                auth: {
+                    user: { authCode: '' },
+                    admin: {
+                        adminUsername: partial.adminUsername,
+                        adminPassword: partial.adminPassword,
+                    },
+                },
+                apiTokens: {
+                    tokens: {
+                        fixture: {
+                            id: 'fixture-token',
+                            name: 'fixture-token',
+                            token: 'fixture-token',
+                            owner: 'test',
+                            permissions: ['admin'],
+                            expiresAt: null,
+                            autoDelete: false,
+                        },
+                    },
+                },
+            }));
+            const session = await createSession(f.env, 'admin');
+
+            const sessionResponse = await serveFile(f.context({
+                search: '?from=admin&preview=1',
+                headers: { Cookie: session.cookie.split(';')[0] },
+            }));
+            assert.equal(sessionResponse.status, 403);
+
+            const tokenResponse = await serveFile(f.context({
+                search: '?from=admin&preview=1',
+                headers: { Authorization: 'Bearer fixture-token' },
+            }));
+            assert.equal(tokenResponse.status, 403);
+            assert.equal(f.bucket.calls.get.length, 0);
+        });
+    }
+
+    it('fails closed for admin previews with non-string stored credentials', async () => {
+        const f = fixture({ metadata: { ListType: 'Block' } });
+        f.values.set('manage@sysConfig@security', JSON.stringify({
+            auth: {
+                user: { authCode: '' },
+                admin: { adminUsername: 123, adminPassword: { unexpected: true } },
+            },
+        }));
+
+        assert.equal((await serveFile(f.context())).status, 403);
+        const session = await createSession(f.env, 'admin');
+        const response = await serveFile(f.context({
+            search: '?from=admin&preview=1',
+            headers: { Cookie: session.cookie.split(';')[0] },
+        }));
+        assert.equal(response.status, 403);
+        assert.equal(f.bucket.calls.get.length, 0);
+    });
+
+    it('returns 503 instead of accepting a valid admin session when security config cannot be read', async () => {
+        const f = fixture({ metadata: { ListType: 'Block' } });
+        const session = await createSession(f.env, 'admin');
+        invalidateSettingCache(f.env.img_url, 'manage@sysConfig@security');
+        const originalGet = f.env.img_url.get.bind(f.env.img_url);
+        f.env.img_url.get = async key => {
+            if (key === 'manage@sysConfig@security') throw new Error('database unavailable');
+            return originalGet(key);
+        };
+
+        const response = await serveFile(f.context({
+            search: '?from=admin&preview=1',
+            headers: { Cookie: session.cookie.split(';')[0] },
+        }));
+
+        assert.equal(response.status, 503);
+        assert.equal(await response.text(), 'Security config unavailable');
+        assert.equal(f.bucket.calls.get.length, 0);
+    });
+
+    it('keeps valid admin session and admin token previews in open setup', async () => {
+        const f = fixture({
+            metadata: { ListType: 'Block' },
+            vars: { BASIC_USER: '', BASIC_PASS: '' },
+        });
+        f.values.set('manage@sysConfig@security', JSON.stringify({
+            apiTokens: {
+                tokens: {
+                    fixture: {
+                        id: 'fixture-token',
+                        name: 'fixture-token',
+                        token: 'fixture-token',
+                        owner: 'test',
+                        permissions: ['admin'],
+                        expiresAt: null,
+                        autoDelete: false,
+                    },
+                },
+            },
+        }));
+        const session = await createSession(f.env, 'admin');
+
+        const sessionResponse = await serveFile(f.context({
+            search: '?from=admin&preview=1',
+            headers: { Cookie: session.cookie.split(';')[0] },
+        }));
+        const tokenResponse = await serveFile(f.context({
+            search: '?from=admin&preview=1',
+            headers: { Authorization: 'Bearer fixture-token' },
+        }));
+
+        assert.equal(sessionResponse.status, 200);
+        assert.equal(tokenResponse.status, 200);
+        await sessionResponse.arrayBuffer();
+        await tokenResponse.arrayBuffer();
     });
 
     it('does not inherit authCore open setup mode for hints or fake credentials', async () => {

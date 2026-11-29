@@ -4,6 +4,7 @@ export const CHAT_DIRECTORY = '__chat__';
 export const CHAT_DIRECTORY_PREFIX = `${CHAT_DIRECTORY}/`;
 export const CHAT_TEXT_PREFIX = '__chat_text__/';
 
+/** @param {URL | null} url */
 export function isChatRequestFromUrl(url) {
     if (!url) return false;
     return url.searchParams.get('sourceApp') === CHAT_SOURCE_APP ||
@@ -26,8 +27,14 @@ export function applyChatTransferMetadata(metadata, messageType = 'file') {
     return metadata;
 }
 
+/** @param {Record<string, unknown> | null} [metadata] */
 export function isChatTransferRecord(metadata = {}) {
-    return metadata.SourceApp === CHAT_SOURCE_APP && metadata.RecordType === CHAT_RECORD_TYPE;
+    return metadata?.SourceApp === CHAT_SOURCE_APP && metadata.RecordType === CHAT_RECORD_TYPE;
+}
+
+/** @param {Record<string, unknown> | null} metadata */
+export function hasChatTextBody(metadata) {
+    return isChatTransferRecord(metadata) && metadata.MessageType === 'text' && metadata.MessageTextInValue === true;
 }
 
 export function createChatTextRecordId() {
@@ -38,15 +45,17 @@ export function createChatTextRecordId() {
 
 export async function listAllKeysByPrefix(db, prefix) {
     const keys = [];
+    const seen = new Set();
     let cursor = undefined;
 
     while (true) {
         const response = await db.list({ prefix, limit: 1000, cursor });
-        keys.push(...(response?.keys || []));
-        if (response?.list_complete !== false || !response?.cursor) {
-            break;
-        }
+        if (!Array.isArray(response?.keys)) throw new Error('Invalid chat key listing');
+        keys.push(...response.keys);
+        if (!response.cursor && response.list_complete !== false) break;
+        if (!response.cursor || seen.has(response.cursor)) throw new Error('Incomplete chat key listing');
         cursor = response.cursor;
+        seen.add(cursor);
     }
 
     return keys;

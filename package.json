@@ -8,7 +8,9 @@
     "typecheck": "tsc -p tsconfig.audit.json",
     "start": "npm run worker:dev",
     "patch:admin-session": "node scripts/patch-admin-session.mjs",
+    "patch:backup-settings": "node scripts/patch-backup-settings.mjs",
     "patch:music-admin-password": "node scripts/patch-music-admin-password.mjs",
+    "patch:others-save-result": "node scripts/patch-others-save-result.mjs",
     "patch:tg-upload-performance": "node scripts/patch-tg-upload-performance.mjs",
     "generate:worker-routes": "node deploy/worker/generate-routes.js",
     "verify:worker-routes": "node deploy/worker/generate-routes.js --check",
@@ -23,7 +25,10 @@
     "@aws-sdk/client-s3": "^3.1159.0"
   },
   "overrides": {
-    "fast-xml-parser": "^5.3.6"
+    "mocha": {
+      "glob": "^14.0.6",
+      "minimatch": "^11.0.9"
+    }
   },
   "devDependencies": {
     "mocha": "^12.0.3",

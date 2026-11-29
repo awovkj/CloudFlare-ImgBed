@@ -18,7 +18,7 @@ npm start
 | 命令 | 用途 |
 | --- | --- |
 | `npm test` | 运行测试与 Worker 路由一致性检查 |
-| `npm run typecheck` | 检查共享安全、MIME、分片协议与上传策略的类型契约 |
+| `npm run typecheck` | 检查索引变更、分片合并状态、上传策略及共享安全模块的类型契约 |
 | `npm run build:worker` | 执行 Workers 部署预检 |
 | `npm run worker:dev` | 启动本地开发服务，默认端口 `8788` |
 | `npm run worker:deploy` | 部署生产环境 |
@@ -53,6 +53,7 @@ test/        自动化测试
 - HF 大文件直传先完成分片再提交引用，完成目标绑定服务端签发会话；异常保留恢复收据，不盲重发。提交只携带分片结果，不再回传或打印大量签名 URL。
 - 应用层不限制上传文件大小、扩展名或 MIME 类型，旧 `UPLOAD_MAX_*` / `UPLOAD_ALLOWED_*` 配置不再生效。Cloudflare 与存储通道自身的限制仍适用；分片的 `fileSize` / `chunkSize` 用于完整性校验，不是文件大小配额。部署后强制刷新旧浏览器缓存。
 - 配置示例见 `.dev.vars.example`。生产必须设置强管理员凭据；`FETCH_ALLOWED_HOSTS` 为空时 URL 抓取代理关闭。精确 CORS 白名单不代替鉴权。
+- Chat 登录改用 HttpOnly 会话；上传密码不再写入页面或下载地址。使用过旧版 Chat 的部署请按[升级与历史记录清理说明](docs/maintenance-upgrade.md)轮换 Telegram 凭据、清理旧记录，并核对 WebDAV 配置。
 
 完整审计、修复原理、配置迁移、Git 历史检查与验证结果见 [审计报告](docs/audit-upgrade-2026-10.md)。免费额度架构与边界见 [优化方案](docs/OPTIMIZATION-FREE-TIER-2026-11.md)，代码落地、迁移和自动化证据见 [实施与验证记录](docs/FREE-TIER-IMPLEMENTATION-2026-11.md)。默认 Office 本地预览限制为 15 MiB，Excel 展示最多 300 行 / 50 列；复杂排版与图表可能降级。
 
@@ -72,7 +73,6 @@ test/        自动化测试
 | `functions/music/_middleware.js` | 同上，原包装为 no-op |
 | `functions/utils/deleteFile.js` 与 `functions/api/manage/delete/[[path]].js` | 已合并共享实现并补远端失败回归测试；保留工具与路由兼容入口，不删除文件 |
 | `functions/file/fileTools.js`、`functions/upload/chunkProtocol.js`、`functions/upload/chunkUpload.js`、`functions/utils/auth/tokenValidator.js` | 保留文件；其中 6 个无调用导出函数列入待确认清理，函数名和证据见审计报告 |
-| `package.json` 的 `overrides.fast-xml-parser` | 新 SDK 已不使用该包，待确认移除失效配置；四个直接依赖均保留 |
 | `js/*.hash.js`、`css/*.hash.css`、`scripts/patch-*.mjs`、`test/`、数据库 SQL | 保留，含动态加载 / 构建 / 回归 / D1 实际引用 |
 | `img/海报.png` | 保留 README 引用，仅排除静态部署，已执行 |
 | `.github/workflows/sync-release.yml` | 无上游发布同步需求时可确认删除 |

@@ -47,12 +47,13 @@ export function stripSensitiveMetadataInPlace(metadata = {}) {
     delete metadata[key];
   }
 
-  if (metadata.WebDAVBaseUrl) {
-    const safeBaseUrl = stripUrlUserinfo(metadata.WebDAVBaseUrl);
+  const record = /** @type {Record<string, any>} */ (metadata);
+  if (record.WebDAVBaseUrl) {
+    const safeBaseUrl = stripUrlUserinfo(record.WebDAVBaseUrl);
     if (safeBaseUrl) {
-      metadata.WebDAVBaseUrl = safeBaseUrl;
+      record.WebDAVBaseUrl = safeBaseUrl;
     } else {
-      delete metadata.WebDAVBaseUrl;
+      delete record.WebDAVBaseUrl;
     }
   }
 
@@ -78,6 +79,15 @@ export function stripConfigDerivedMetadataInPlace(metadata = {}) {
   }
 
   return metadata;
+}
+
+export function requiresPersistedMetadataCleanup(metadata = {}) {
+  if (!metadata || typeof metadata !== 'object') {
+    return false;
+  }
+
+  return SENSITIVE_METADATA_KEYS.some(key => key in metadata)
+    || CONFIG_DERIVED_METADATA_KEYS.some(key => key in metadata);
 }
 
 export function cleanPersistedMetadata(metadata = {}) {

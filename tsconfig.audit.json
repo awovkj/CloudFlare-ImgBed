@@ -16,8 +16,17 @@
     "functions/utils/urlSafety.js",
     "functions/utils/requestLimits.js",
     "functions/utils/fileTypes.js",
+    "functions/utils/auth/adminCredentials.js",
+    "functions/utils/auth/sessionConfig.js",
+    "functions/utils/chat.js",
+    "functions/utils/d1QueryBudget.js",
+    "functions/utils/indexFilter.js",
+    "functions/utils/indexMode.js",
+    "functions/utils/indexMemory.js",
     "functions/upload/huggingface/multipartProtocol.js",
+    "functions/upload/chunkMergeState.js",
     "functions/upload/chunkProtocol.js",
-    "functions/upload/uploadPolicy.js"
+    "functions/upload/uploadPolicy.js",
+    "src/uploadRequestRouting.js"
   ]
 }

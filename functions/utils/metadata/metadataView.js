@@ -22,18 +22,52 @@ export async function buildFileMetadataForManagement(db, env, metadata = {}, vie
 }
 
 export async function serializeFileRecordForManagement(db, env, file, viewContext = null) {
-  const id = file.id || file.name;
-  let metadata = file.metadata;
-  if (file.indexMetadataOnly) {
-    // Storage object identity, upload details and provider-specific fields are
-    // deliberately absent from the SQL index. Hydrate only this result page.
-    const record = await db.getWithMetadata(id);
-    if (record?.metadata) metadata = record.metadata;
+  const [record] = await serializeFileRecordsForManagement(db, env, [file], viewContext);
+  return record;
+}
+
+export async function serializeFileRecordsForManagement(db, env, files, viewContext = null) {
+  const records = Array.isArray(files) ? files : [];
+  if (records.length === 0) return [];
+
+  const context = viewContext || await createMetadataViewContext(db, env);
+  const hydratedMetadata = new Map();
+  const indexOnlyIds = [...new Set(records
+    .filter(file => file?.indexMetadataOnly)
+    .map(file => file.id || file.name)
+    .filter(id => typeof id === 'string' && id.length > 0))];
+
+  if (indexOnlyIds.length > 0) {
+    if (typeof db.getManyWithMetadata === 'function') {
+      const bulkRecords = await db.getManyWithMetadata(indexOnlyIds);
+      if (bulkRecords instanceof Map) {
+        for (const id of indexOnlyIds) {
+          if (bulkRecords.has(id)) hydratedMetadata.set(id, bulkRecords.get(id));
+        }
+      } else if (bulkRecords && typeof bulkRecords === 'object') {
+        for (const id of indexOnlyIds) {
+          if (bulkRecords[id] !== undefined) hydratedMetadata.set(id, bulkRecords[id]);
+        }
+      }
+    } else {
+      await Promise.all(indexOnlyIds.map(async id => {
+        hydratedMetadata.set(id, await db.getWithMetadata(id));
+      }));
+    }
   }
-  return {
-    name: id,
-    metadata: await buildFileMetadataForManagement(db, env, metadata, viewContext),
-  };
+
+  return Promise.all(records.map(async file => {
+    const id = file?.id || file?.name;
+    let metadata = file?.metadata;
+    if (file?.indexMetadataOnly) {
+      const record = hydratedMetadata.get(id);
+      if (record?.metadata) metadata = record.metadata;
+    }
+    return {
+      name: id,
+      metadata: await buildFileMetadataForManagement(db, env, metadata, context),
+    };
+  }));
 }
 
 function enrichS3Metadata(context, sourceMetadata, view) {

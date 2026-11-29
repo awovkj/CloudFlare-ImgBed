@@ -9,6 +9,9 @@
 
 export const INDEX_COVERAGE_STATE_ID = 'file_index';
 
+/** @typedef {{mode: 'hybrid'|'full', ready: boolean, schemaVersion: number, activatedAt: number, legacySchema?: true}} IndexCoverage */
+
+/** @returns {IndexCoverage} */
 function normalizeCoverage(row, legacySchema = false) {
     const schemaVersion = Number(row?.schema_version) || 0;
     const ready = Boolean(
@@ -18,14 +21,13 @@ function normalizeCoverage(row, legacySchema = false) {
     );
     const hybridEnabled = Boolean(row && Number(row.hybrid_enabled) === 1);
     const activatedAt = Number(row?.activated_at) || 0;
-    const coverage = {
+    return {
         mode: hybridEnabled ? 'hybrid' : 'full',
         ready,
         schemaVersion,
         activatedAt,
+        ...(legacySchema ? { legacySchema: true } : {}),
     };
-    if (legacySchema) coverage.legacySchema = true;
-    return coverage;
 }
 
 function missingOptionalModeTable(error) {
@@ -41,14 +43,8 @@ function missingIndexStateTable(error) {
 }
 
 /**
- * @param {any} db
- * @returns {Promise<{
- *   mode: 'hybrid'|'full',
- *   ready: boolean,
- *   schemaVersion: number,
- *   activatedAt: number,
- *   legacySchema?: true
- * }>}
+ * @param {{prepare(sql: string): {bind(id: string): {first(): Promise<Record<string, unknown> | null>}}} | null} db
+ * @returns {Promise<IndexCoverage>}
  */
 export async function getIndexCoverage(db) {
     if (!db || typeof db.prepare !== 'function') {

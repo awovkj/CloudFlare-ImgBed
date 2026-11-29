@@ -10,9 +10,10 @@ export async function onRequest(context) {
         return jsonResponse({ error: 'Method not allowed' }, 405);
     }
 
-    const items = await listChatHistory(context);
-    return jsonResponse({
-        items,
-        totalCount: items.length,
-    });
+    try {
+        const items = await listChatHistory(context);
+        return jsonResponse({ items, totalCount: items.length });
+    } catch {
+        return jsonResponse({ error: '暂时无法读取聊天历史，请稍后重试。' }, 503);
+    }
 }

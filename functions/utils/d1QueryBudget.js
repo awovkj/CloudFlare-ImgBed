@@ -21,9 +21,9 @@ export function createD1QueryBudget(limit = D1_INVOCATION_QUERY_BUDGET) {
         },
         ensure(count = 1) {
             if (this.remaining < count) {
-                const error = new Error('D1 invocation query budget exhausted; retry in a new request');
-                error.code = D1_QUERY_BUDGET_EXHAUSTED;
-                throw error;
+                throw Object.assign(new Error('D1 invocation query budget exhausted; retry in a new request'), {
+                    code: D1_QUERY_BUDGET_EXHAUSTED,
+                });
             }
         },
         consume() {
@@ -53,7 +53,7 @@ function wrapStatement(statement, budget) {
             }
             const value = Reflect.get(target, property, target);
             if (typeof value !== 'function') return value;
-            if (['first', 'all', 'run', 'raw'].includes(property)) {
+            if (typeof property === 'string' && ['first', 'all', 'run', 'raw'].includes(property)) {
                 return async (...args) => {
                     budget.consume();
                     return value.apply(target, args);

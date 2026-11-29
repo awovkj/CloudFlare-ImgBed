@@ -1,20 +1,20 @@
 import { fetchOthersConfig } from '../utils/sysConfig.js';
-import { userAuthCheck, UnauthorizedResponse } from '../utils/auth/userAuth.js';
+import { userAuthCheck } from '../utils/auth/userAuth.js';
+
+const pageHeaders = { 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' };
 
 export async function onRequest(context) {
     const { request, env } = context;
     const url = new URL(request.url);
 
     if (url.pathname !== '/chat' && url.pathname !== '/chat/' && url.pathname !== '/chat.html') {
-        return new Response('Not Found', { status: 404 });
+        return new Response('Not Found', { status: 404, headers: pageHeaders });
     }
 
-    if (url.pathname === '/chat.html') {
-        const redirectUrl = new URL('/chat', request.url);
-        if (url.search) {
-            redirectUrl.search = url.search;
-        }
-        return Response.redirect(redirectUrl.toString(), 302);
+    if (url.pathname === '/chat.html' || url.searchParams.has('authCode')) {
+        url.pathname = '/chat';
+        url.searchParams.delete('authCode');
+        return new Response(null, { status: 302, headers: { ...pageHeaders, Location: url.toString() } });
     }
 
     try {
@@ -22,33 +22,26 @@ export async function onRequest(context) {
         const chatConfig = othersConfig.chatPage || {};
 
         if (!chatConfig.enabled) {
-            return new Response('Chat page is disabled', { status: 403 });
+            return new Response('Chat page is disabled', { status: 403, headers: pageHeaders });
         }
 
-        if (!await userAuthCheck(env, url, request, 'upload')) {
-            return UnauthorizedResponse('Unauthorized');
-        }
-
-        const chatHtmlUrl = new URL('/chat.html', request.url);
-        const assetRequest = new Request(chatHtmlUrl.toString(), {
-            method: 'GET',
-            headers: request.headers,
-        });
+        const authorized = await userAuthCheck(env, url, request, 'upload');
+        const assetRequest = new Request(new URL('/chat.html', url));
         const chatHtml = await env.ASSETS.fetch(assetRequest);
 
         if (!chatHtml.ok) {
-            return new Response('Chat page not found', { status: 404 });
+            return new Response('Chat page not found', { status: 404, headers: pageHeaders });
         }
 
-        const html = await chatHtml.text();
-        return new Response(html, {
-            status: 200,
+        return new Response(chatHtml.body, {
+            status: authorized ? 200 : 401,
             headers: {
+                ...pageHeaders,
                 'Content-Type': 'text/html; charset=utf-8',
             }
         });
     } catch (error) {
         console.error('Error serving chat.html:', error);
-        return new Response('Internal server error', { status: 500 });
+        return new Response('Internal server error', { status: 500, headers: pageHeaders });
     }
 }

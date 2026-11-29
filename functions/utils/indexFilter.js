@@ -7,6 +7,12 @@
  * traversal in indexManager.
  */
 
+/** @typedef {import('./contracts.js').IndexFileRecord} IndexFileRecord */
+/** @typedef {import('./contracts.js').IndexFilterOptions} IndexFilterOptions */
+/** @typedef {import('./contracts.js').IndexPageOptions} IndexPageOptions */
+/** @typedef {import('./contracts.js').IndexPageSide} IndexPageSide */
+
+/** @param {IndexFileRecord[]} files @param {IndexFilterOptions} [options] */
 export function filterIndexFiles(files, options = {}, lastUpdated = 0) {
     const indexedFiles = Array.isArray(files) ? files : [];
     const directory = normalizeDirectory(options.directory);
@@ -131,6 +137,7 @@ export function filterIndexFiles(files, options = {}, lastUpdated = 0) {
     });
 }
 
+/** @param {{files?: IndexFileRecord[], matchedFiles?: IndexFileRecord[], directories?: string[], directFileCount?: number, lastUpdated?: number, options?: IndexPageOptions}} page */
 export function buildIndexResult({
     files = [],
     matchedFiles = files,
@@ -170,6 +177,7 @@ export function buildIndexResult({
     };
 }
 
+/** @param {{legacyResult: IndexPageSide, legacyCandidateFiles: IndexFileRecord[], d1Result: IndexPageSide, options?: IndexPageOptions}} page */
 export function mergeHybridResults({
     legacyResult,
     legacyCandidateFiles,
@@ -244,6 +252,7 @@ export function compareIndexFiles(left, right) {
         compareBinaryStrings(left?.id, right?.id);
 }
 
+/** @param {IndexFilterOptions} [options] */
 export function buildIndexWhere(options = {}) {
     const where = [];
     const params = [];

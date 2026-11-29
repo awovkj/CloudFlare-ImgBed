@@ -1,4 +1,9 @@
-import { ensureChatAccess, getChatTelegramChannels, jsonResponse } from './shared.js';
+import {
+    canManageChatHistory,
+    ensureChatAccess,
+    getChatTelegramChannels,
+    jsonResponse,
+} from './shared.js';
 
 const CHAT_CHUNK_SIZE_BYTES = 19 * 1024 * 1024;
 
@@ -21,6 +26,7 @@ export async function onRequest(context) {
         enabled: true,
         channels: channelItems,
         defaultChannel: channelItems[0]?.name || '',
-        chunkSizeBytes: CHAT_CHUNK_SIZE_BYTES
+        chunkSizeBytes: CHAT_CHUNK_SIZE_BYTES,
+        canClear: await canManageChatHistory(context),
     });
 }

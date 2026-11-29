@@ -7,6 +7,7 @@ import { createSession, validateSession } from '../../utils/auth/sessionManager.
 import { verifyPassword } from '../../utils/auth/passwordHash.js';
 import { createJsonResponse, createNoStoreTextResponse } from "../../utils/response.js";
 import { verifyTempLinkReceipt } from "../../upload/tempLinkReceipt.js";
+import { getAdminCredentialState } from "../../utils/auth/adminCredentials.js";
 
 async function errorHandling(context) {
   try {
@@ -93,21 +94,25 @@ async function continueWithAdminSession(context) {
  * @param {string} pathname - 请求路径
  * @returns {string} 需要的权限类型
  */
-function extractRequiredPermission(pathname) {
-  // 提取路径中的关键部分
-  const pathParts = pathname.toLowerCase().split('/');
+export function extractRequiredPermission(pathname, method = 'GET', search = '') {
+  const normalizedPath = String(pathname || '').replace(/\/+$/, '') || '/';
+  const normalizedMethod = String(method || 'GET').toUpperCase();
+  const path = normalizedPath.toLowerCase();
 
-  // 检查是否包含delete路径
-  if (pathParts.includes('delete')) {
+  if (path === '/api/manage/list') {
+    const action = (new URLSearchParams(search || '').get('action') || '').trim();
+    return normalizedMethod === 'GET' && !action ? 'list' : 'admin';
+  }
+
+  if (path === '/api/manage/batch/list') {
+    const includeValue = (new URLSearchParams(search || '').get('includeValue') || '').trim();
+    return normalizedMethod === 'GET' && includeValue !== 'true' ? 'list' : 'admin';
+  }
+
+  if (path === '/api/manage/delete' || path.startsWith('/api/manage/delete/')) {
     return 'delete';
   }
 
-  // 检查是否包含list路径
-  if (pathParts.includes('list')) {
-    return 'list';
-  }
-
-  // 其余管理端点默认要求管理员权限（token 无此权限，等同拒绝 token 访问）
   return 'admin';
 }
 
@@ -120,6 +125,7 @@ function extractRequiredPermission(pathname) {
  * 签发给上传者，绑定 fileId 且短 TTL，无法跨文件或长期滥用。
  */
 async function tryTempLinkReceiptAccess(context, pathname) {
+  if (context.request.method !== 'POST') return false;
   if (!pathname.startsWith('/api/manage/temp-link/')) return false;
 
   const receipt = context.request.headers.get('X-Upload-Receipt');
@@ -151,7 +157,8 @@ async function authentication(context) {
     });
   }
 
-  const pathname = new URL(context.request.url).pathname;
+  const requestUrl = new URL(context.request.url);
+  const pathname = requestUrl.pathname;
   if (pathname === '/api/manage/sysConfig/showStats') {
     return context.next();
   }
@@ -160,12 +167,6 @@ async function authentication(context) {
   // 仅对 /api/manage/temp-link/{fileId} 生效，且凭证必须与路径中的 fileId 匹配。
   if (await tryTempLinkReceiptAccess(context, pathname)) {
     context.data.auth = { authType: 'user', method: 'upload-receipt' };
-    return context.next();
-  }
-
-  const adminSession = await validateSession(context.env, context.request, 'admin');
-  if (adminSession.valid) {
-    context.data.auth = { authType: 'admin', method: 'session' };
     return context.next();
   }
 
@@ -182,12 +183,25 @@ async function authentication(context) {
       headers: { ...corsHeaders, 'Cache-Control': 'no-store' },
     });
   }
-  const basicUser = securityConfig?.auth?.admin?.adminUsername || "";
-  const basicPass = securityConfig?.auth?.admin?.adminPassword || "";
+  const {
+    adminUsername: basicUser,
+    adminPassword: basicPass,
+    adminConfigured,
+    adminMisconfigured,
+  } = getAdminCredentialState(securityConfig);
 
-  const usernameConfigured = typeof basicUser !== 'undefined' && basicUser !== null && basicUser !== "";
-  const passwordConfigured = typeof basicPass !== 'undefined' && basicPass !== null && basicPass !== "";
-  const adminConfigured = usernameConfigured || passwordConfigured;
+  if (adminMisconfigured) {
+    return createJsonResponse({ error: 'Admin authentication is misconfigured' }, {
+      status: 503,
+      headers: { ...corsHeaders, 'Cache-Control': 'no-store' },
+    });
+  }
+
+  const adminSession = await validateSession(context.env, context.request, 'admin');
+  if (adminSession.valid) {
+    context.data.auth = { authType: 'admin', method: 'session' };
+    return context.next();
+  }
 
   if (!adminConfigured) {
     // 无需身份验证
@@ -198,7 +212,11 @@ async function authentication(context) {
       // 首先尝试使用API Token验证
 
       // 根据请求的 url 判断所需权限
-      const requiredPermission = extractRequiredPermission(pathname);
+      const requiredPermission = extractRequiredPermission(
+        pathname,
+        context.request.method,
+        requestUrl.search,
+      );
 
       const db = getDatabase(context.env);
       const tokenValidation = await validateApiToken(context.request, db, requiredPermission);
@@ -209,14 +227,19 @@ async function authentication(context) {
       }
 
       // 回退到使用传统身份认证方式
+      const scheme = context.request.headers.get('Authorization').split(/\s+/, 1)[0];
+      if (scheme !== 'Basic') {
+        return UnauthorizedException('Invalid credentials.');
+      }
+
       const basicAuthResult = basicAuthentication(context.request);
       if (basicAuthResult instanceof Response) {
         return basicAuthResult;
       }
 
       const { user, pass } = basicAuthResult;
-      const usernameValid = usernameConfigured ? basicUser === user : true;
-      const passwordValid = passwordConfigured ? await verifyPassword(pass, basicPass) : true;
+      const usernameValid = basicUser === user;
+      const passwordValid = await verifyPassword(pass, basicPass);
       if (!usernameValid || !passwordValid) {
         return UnauthorizedException('Invalid credentials.');
       } else {
