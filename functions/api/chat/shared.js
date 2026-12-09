@@ -6,6 +6,8 @@ import { CHAT_DIRECTORY, CHAT_DIRECTORY_PREFIX, CHAT_RECORD_TYPE, CHAT_SOURCE_AP
 import { cleanPersistedMetadata } from '../../utils/metadata/metadataSecurity.js';
 import { getDatabase } from '../../utils/databaseAdapter.js';
 import { addFileToIndex, readIndex, batchRemoveFilesFromIndex } from '../../utils/indexManager.js';
+import { getIndexDb } from '../../utils/indexSql.js';
+import { getDedicatedIndexClearState } from '../../utils/indexMode.js';
 import { requireIndexMutation } from '../../utils/indexMutation.js';
 import { flushPendingOperations } from '../../utils/indexPending.js';
 import { getD1QueryBudget, withD1QueryBudget } from '../../utils/d1QueryBudget.js';
@@ -28,9 +30,16 @@ export const CHAT_CLEAR_INDEX_DRAIN_MAX_PASSES = 20;
  * receipt. Apply every recoverable journal before reading the D1 history so
  * the following batch_remove commits after those adds. Their receipts then
  * keep later scans from resurrecting the cleared rows.
+ *
+ * When the dedicated index has no rows, it cannot be the only visible source.
+ * Its journals stay queued and the KV index serves the clear instead.
  */
-async function drainChatIndexJournalsBeforeClear(context) {
-    if (!context?.env?.img_index) return;
+async function drainChatIndexJournalsBeforeClear(context, indexState) {
+    if (!indexState?.configured || !indexState.initialized) return;
+    if (!indexState.ready) {
+        if (!indexState.authoritative) return;
+        throw indexNotReadyError();
+    }
 
     for (let pass = 0; pass < CHAT_CLEAR_INDEX_DRAIN_MAX_PASSES; pass++) {
         // Five write batches plus readiness/receipt checks need up to 13
@@ -47,7 +56,7 @@ async function drainChatIndexJournalsBeforeClear(context) {
             throw new Error(result.error || 'Failed to drain pending index journals');
         }
         if (result.skipped) {
-            throw new Error('Dedicated index is not ready; retry clearing chat history after migration or rebuild completes');
+            throw indexNotReadyError();
         }
 
         const hasPendingQueue = (Number(result.remaining) || 0) > 0;
@@ -57,6 +66,51 @@ async function drainChatIndexJournalsBeforeClear(context) {
     }
 
     throw new Error('Pending index journals exceeded the clear-history drain bound');
+}
+
+function indexNotReadyError() {
+    return Object.assign(
+        new Error('Dedicated index is not ready; retry clearing chat history after migration or rebuild completes'),
+        { code: 'DEDICATED_INDEX_NOT_READY' },
+    );
+}
+
+async function resolveChatClearIndexState(env) {
+    const indexDb = getIndexDb(env);
+    if (!indexDb) {
+        return { configured: false, ready: false, initialized: false, authoritative: false };
+    }
+    try {
+        return await getDedicatedIndexClearState(indexDb);
+    } catch (error) {
+        const stateError = new Error(
+            `Failed to read dedicated index state: ${error?.message || String(error)}`,
+        );
+        stateError.code = 'DEDICATED_INDEX_STATE_FAILED';
+        stateError.cause = error;
+        throw stateError;
+    }
+}
+
+/**
+ * `D1Database.deleteMany` throws once a native batch fails; earlier batches
+ * remain committed. Convert that into per-key results so a partial clear is
+ * reported instead of turning the whole request into an opaque 500.
+ */
+async function deleteChatRecords(db, ids) {
+    if (ids.length === 0) return new Map();
+    try {
+        return await db.deleteMany(ids);
+    } catch (error) {
+        const partial = error?.deleteManyResults;
+        const results = new Map();
+        for (const id of ids) {
+            results.set(id, partial instanceof Map && partial.has(id)
+                ? partial.get(id)
+                : { success: false, error });
+        }
+        return results;
+    }
 }
 
 export function jsonResponse(payload, status = 200, headers = {}) {
@@ -243,15 +297,21 @@ export async function clearChatHistory(context) {
     const url = new URL(request.url);
     const db = getDatabase(env);
 
-    await drainChatIndexJournalsBeforeClear(context);
+    // A fresh deployment can carry an img_index binding whose schema was never
+    // applied, or whose row table is still empty. Such an index cannot hold a
+    // chat row that the KV index does not, so clearing must keep working.
+    // A paused index that still owns rows stays fail-closed.
+    const indexState = await resolveChatClearIndexState(env);
+    await drainChatIndexJournalsBeforeClear(context, indexState);
 
     // Clearing is destructive. Do not interpret a failed index read as an
     // empty history and fall through to deleting unindexed chat text keys.
     const history = await listChatHistory(context, {
         includeText: false,
-        // Once a dedicated index is configured, a readable KV snapshot is
-        // too old to be a safe source for a destructive clear operation.
-        requireDedicatedIndex: Boolean(env.img_index),
+        // Once the dedicated index owns rows, its rows are the source of
+        // truth even while paused; a readable KV snapshot is too old to be a
+        // safe source for a destructive clear operation.
+        requireDedicatedIndex: indexState.authoritative,
     });
     const deletedIds = [];
     const failedIds = [];
@@ -332,7 +392,7 @@ export async function clearChatHistory(context) {
             }
         }
 
-        const textResults = await db.deleteMany(textIds);
+        const textResults = await deleteChatRecords(db, textIds);
         for (const id of textIds) {
             if (textResults.get(id)?.success) {
                 deletedIds.push(id);
@@ -347,7 +407,7 @@ export async function clearChatHistory(context) {
     // Keep them when index removals cannot be made durable; do not scan again
     // after deletion and accidentally include concurrently written messages.
     if (indexRemovalComplete) {
-        const strayResults = await db.deleteMany(strayIds);
+        const strayResults = await deleteChatRecords(db, strayIds);
         for (const id of strayIds) {
             if (!strayResults.get(id)?.success) {
                 console.warn('Failed to delete stray chat text key:', id, strayResults.get(id)?.error);

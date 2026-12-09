@@ -43,6 +43,47 @@ function missingIndexStateTable(error) {
 }
 
 /**
+ * Classify the dedicated index for destructive chat clearing.
+ *
+ * A dedicated index can be the only place a chat row is visible. Requiring it
+ * while it is paused prevents a clear from silently missing records. Two cases
+ * are still safe to serve from KV:
+ *   - the schema was never applied (schema version < 2);
+ *   - the row table is empty, so D1 cannot hold a row that KV does not have.
+ *
+ * @param {{prepare(sql: string): any} | null} db
+ * @returns {Promise<{configured: boolean, ready: boolean, initialized: boolean, authoritative: boolean}>}
+ */
+export async function getDedicatedIndexClearState(db) {
+    if (!db || typeof db.prepare !== 'function') {
+        return { configured: false, ready: false, initialized: false, authoritative: false };
+    }
+
+    const coverage = await getIndexCoverage(db);
+    // A missing index_state row (schema not applied) reports version 0. Older
+    // version-2 databases may also lack the optional hybrid table, which still
+    // leaves a usable file_index and must be probed below.
+    if (coverage.schemaVersion !== 2) {
+        return { configured: true, ready: false, initialized: false, authoritative: false };
+    }
+    if (coverage.ready) {
+        return { configured: true, ready: true, initialized: true, authoritative: true };
+    }
+
+    // A paused index may still be the only visible source for rows that were
+    // written while it was ready. Probe for one row instead of trusting the
+    // aggregate snapshot, which is not maintained while ready=0.
+    const row = await db.prepare('SELECT 1 AS present FROM file_index LIMIT 1').first();
+    const hasRows = Boolean(row);
+    return {
+        configured: true,
+        ready: coverage.ready,
+        initialized: true,
+        authoritative: coverage.ready || hasRows,
+    };
+}
+
+/**
  * @param {{prepare(sql: string): {bind(id: string): {first(): Promise<Record<string, unknown> | null>}}} | null} db
  * @returns {Promise<IndexCoverage>}
  */

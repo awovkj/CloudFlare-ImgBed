@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 
 import { clearChatHistory } from '../functions/api/chat/shared.js';
+import { buildChatClearFailureResponse } from '../functions/api/chat/clear.js';
 import { replaceIndexRows } from '../functions/utils/indexSql.js';
 import { createIndexOperation, flushPendingOperations } from '../functions/utils/indexPending.js';
 import { readIndex, reconcileIndexMetadata, saveChunkedIndex } from '../functions/utils/indexManager.js';
@@ -341,6 +342,49 @@ describe('chat history clearing reliability', () => {
         assert.equal(kv.metadata.has(textId), true);
         assert.equal(kv.values.has(strayId), true);
         assert.deepEqual(kv.deletes, []);
+    });
+
+    it('clears from the legacy KV index while the dedicated index has no rows yet', async () => {
+        const textId = '__chat_text__/fresh.txt';
+        const fileId = '__chat__/fresh.png';
+        const textMetadata = chatMetadata('fresh.txt', 100);
+        const fileMetadata = chatMetadata('fresh.png', 101, {
+            MessageType: 'file',
+            FileName: 'fresh.png',
+            FileType: 'image/png',
+            Channel: 'CloudflareR2',
+            ChannelName: 'R2_fixture',
+        });
+        const fixture = await createFixture([
+            { id: textId, metadata: textMetadata },
+            { id: fileId, metadata: fileMetadata },
+        ]);
+        try {
+            // A freshly applied index.sql: the schema exists, but no migration
+            // or rebuild has published it yet, so KV is still the live source.
+            fixture.d1.raw.exec('DELETE FROM file_index');
+            fixture.d1.raw.exec(
+                "UPDATE index_state SET ready = 0, last_updated = 0, total_count = 0 WHERE id = 'file_index'",
+            );
+            await saveChunkedIndex(fixture.context, {
+                files: [
+                    { id: textId, metadata: textMetadata },
+                    { id: fileId, metadata: fileMetadata },
+                ],
+                totalCount: 2,
+                lastUpdated: 101,
+            });
+
+            const result = await clearChatHistory(fixture.context);
+
+            assert.deepEqual(result.deletedIds.sort(), [textId, fileId].sort());
+            assert.deepEqual(result.failedIds, []);
+            assert.equal(fixture.kv.metadata.has(textId), false);
+            assert.equal(fixture.kv.metadata.has(fileId), false);
+            assert.deepEqual(fixture.remoteDeletes, [fileId]);
+        } finally {
+            fixture.d1.close();
+        }
     });
 
     it('refuses to clear from a readable stale KV snapshot while the dedicated index is paused', async () => {
@@ -726,3 +770,40 @@ describe('chat history clearing reliability', () => {
         }
     });
 });
+
+describe('chat clear failure response', () => {
+    it('reports a paused dedicated index as a retryable error instead of a bare 500', async () => {
+        const response = buildChatClearFailureResponse(Object.assign(
+            new Error('Dedicated index is not ready'),
+            { code: 'DEDICATED_INDEX_NOT_READY' },
+        ));
+
+        assert.equal(response.status, 503);
+        const body = await response.json();
+        assert.equal(body.success, false);
+        assert.equal(body.code, 'DEDICATED_INDEX_NOT_READY');
+        assert.match(body.error, /索引尚未就绪/);
+        assert.ok(body.requestId);
+    });
+
+    it('reports an exhausted D1 query budget as retryable', async () => {
+        const response = buildChatClearFailureResponse(Object.assign(
+            new Error('D1 invocation query budget exhausted'),
+            { code: 'D1_QUERY_BUDGET_EXHAUSTED' },
+        ));
+
+        assert.equal(response.status, 429);
+        const body = await response.json();
+        assert.match(body.error, /再次点击清空/);
+    });
+
+    it('keeps an unexpected failure readable', async () => {
+        const response = buildChatClearFailureResponse(new Error('boom'));
+
+        assert.equal(response.status, 500);
+        const body = await response.json();
+        assert.equal(body.code, 'CHAT_CLEAR_FAILED');
+        assert.doesNotMatch(body.error, /Internal Server Error/);
+    });
+});
+
