@@ -4,219 +4,183 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>视频放映室</title>
-<link rel="stylesheet" href="/css/theme-m3.css">
 <style>
 *,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
 :root{
-  --paper:#f3ede3;--paper-2:#fffcf6;--paper-3:#e6dbcc;
-  --ink:#1c1815;--muted:#6f6357;--faint:#9b8e7f;
-  --line:rgba(43,35,27,.12);--line-strong:rgba(43,35,27,.26);
-  --stage:#080809;--stage-2:#161312;
-  --amber:#b5733a;--amber-dark:#7d4222;--amber-soft:#e9c59c;--teal:#4e7470;
-  --shadow:0 40px 90px rgba(45,35,23,.16);--shadow-soft:0 14px 34px rgba(45,35,23,.08);
-  --radius:24px;--ease:cubic-bezier(.22,0,.2,1);
-  --display:"Iowan Old Style","Palatino Linotype","Noto Serif CJK SC","Songti SC",serif;
-  --body:"Aptos","Segoe UI Variable Text","Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+  --bg:#ffffff;
+  --hover:#f5f5f5;
+  --selected:#f1f1f1;
+  --text:#111111;
+  --text-2:#666666;
+  --text-3:#999999;
+  --line:#e8e8e8;
+  --line-2:#d6d6d6;
+  --font:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+  --ease:cubic-bezier(.2,0,0,1);
 }
-html{background:var(--paper);color-scheme:light}
-body{min-height:100vh;padding:22px;font-family:var(--body);color:var(--ink);background:radial-gradient(circle at 8% -12%,rgba(181,115,58,.18),transparent 36%),radial-gradient(circle at 104% 8%,rgba(78,116,112,.14),transparent 34%),linear-gradient(140deg,var(--paper-2),var(--paper) 62%,#ece2d4);-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
-body::before{content:"";position:fixed;inset:0;pointer-events:none;opacity:.5;background:linear-gradient(rgba(43,35,27,.035) 1px,transparent 1px),linear-gradient(90deg,rgba(43,35,27,.03) 1px,transparent 1px);background-size:46px 46px;mask-image:linear-gradient(to bottom,#000,transparent 72%)}
-.app-shell{position:relative;width:min(1520px,100%);min-height:calc(100vh - 44px);margin:auto;overflow:hidden;border:1px solid var(--line);border-radius:32px;background:linear-gradient(160deg,rgba(255,252,246,.94),rgba(246,239,230,.88));box-shadow:var(--shadow)}
-.app-shell::before{content:"";position:absolute;inset:14px;border:1px solid rgba(43,35,27,.06);border-radius:24px;pointer-events:none}
-.app-container{position:relative;z-index:1;display:grid;grid-template-columns:minmax(0,1fr) 386px;min-height:calc(100vh - 44px)}
-.video-main{min-width:0;padding:24px 30px 30px;display:grid;grid-template-rows:auto 1fr auto;gap:18px}
-.loading,.empty-state{min-height:calc(100vh - 132px);display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;gap:16px;padding:56px 24px;color:var(--muted)}
-.loading-spinner{width:42px;height:42px;border-radius:50%;border:2px solid rgba(43,35,27,.14);border-top-color:var(--amber);animation:spin .9s linear infinite}
+html{height:100%;background:#fff;color-scheme:light}
+body{height:100%;overflow:hidden;background:#fff;color:var(--text);font-family:var(--font);font-size:14px;-webkit-font-smoothing:antialiased}
+button,input{font:inherit;color:inherit}
+button{border:0;background:none;cursor:pointer;padding:0}
+svg{display:block}
+button:focus-visible,input:focus-visible{outline:2px solid #111;outline-offset:2px}
+
+/* ░ page frame ░ */
+.app{width:100%;max-width:1760px;height:100vh;margin:0 auto;padding:20px 28px 22px;display:flex;flex-direction:column;gap:16px;overflow:hidden}
+@supports (height:100dvh){.app{height:100dvh}}
+.app-header{flex:0 0 auto;min-height:30px;display:flex;align-items:center;justify-content:space-between;gap:16px}
+.app-title{display:flex;align-items:baseline;gap:9px;font-size:16px;font-weight:650;letter-spacing:-.01em}
+.app-count{font-size:12px;font-weight:500;color:var(--text-3);font-variant-numeric:tabular-nums}
+.header-btn{height:30px;padding:0 11px;border:1px solid var(--line);border-radius:8px;font-size:12px;color:var(--text-2);transition:background .15s var(--ease),border-color .15s var(--ease),color .15s var(--ease)}
+.header-btn:hover{background:var(--hover);border-color:var(--line-2);color:var(--text)}
+.header-btn[aria-expanded="true"]{color:var(--text)}
+
+.workspace{flex:1;min-height:0;display:grid;grid-template-columns:minmax(0,1fr) 328px;grid-template-rows:minmax(0,1fr);gap:24px}
+.app.no-sidebar .workspace{grid-template-columns:minmax(0,1fr)}
+.app.no-sidebar .sidebar{display:none}
+
+/* ░ watch pane ░ */
+.watch{min-width:0;min-height:0;display:flex;flex-direction:column;justify-content:center}
+.watch-inner{width:100%;max-width:min(100%,calc((100vh - 240px) * 1.7778));margin:0 auto;display:flex;flex-direction:column;gap:12px}
+.player{min-width:0}
+.stage{position:relative;width:100%;aspect-ratio:16/9;overflow:hidden;border-radius:10px;background:#000;cursor:pointer}
+.stage video{width:100%;height:100%;object-fit:contain;background:#000;display:block}
+.play-overlay{position:absolute;inset:0;z-index:2;display:flex;align-items:center;justify-content:center;pointer-events:none;opacity:0;transition:opacity .18s var(--ease)}
+.stage.is-paused .play-overlay{opacity:1}
+.stage.has-notice .play-overlay{opacity:0}
+.play-overlay-btn{width:60px;height:60px;border-radius:50%;display:grid;place-items:center;background:rgba(255,255,255,.94);color:#111;box-shadow:0 2px 14px rgba(0,0,0,.22)}
+.play-overlay-btn svg{width:22px;height:22px}
+.stage-notice{position:absolute;left:50%;top:50%;z-index:3;transform:translate(-50%,-50%);width:min(420px,calc(100% - 40px));padding:14px 16px;border-radius:10px;background:rgba(17,17,17,.86);color:#fff;font-size:12.5px;line-height:1.65;text-align:center}
+.stage-notice[hidden]{display:none}
+
+/* ░ controls ░ */
+.controls{display:flex;flex-direction:column;gap:4px}
+.progress{position:relative;height:3px;border-radius:99px;background:#e9e9e9;cursor:pointer;transition:height .15s var(--ease)}
+.progress::before{content:"";position:absolute;inset:-9px 0}
+.progress:hover{height:5px}
+.progress-buffer{position:absolute;left:0;top:0;bottom:0;width:0;border-radius:inherit;background:#d9d9d9}
+.progress-fill{position:absolute;inset:0;border-radius:inherit;background:#111;transform-origin:left center;transform:scaleX(0);will-change:transform}
+.control-row{display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:36px}
+.control-left,.control-right{display:flex;align-items:center;gap:2px;min-width:0}
+.ctl-btn{width:34px;height:34px;border-radius:8px;display:inline-flex;align-items:center;justify-content:center;color:#333;transition:background .15s var(--ease),color .15s var(--ease);flex:0 0 auto}
+.ctl-btn:hover{background:var(--hover);color:#000}
+.ctl-btn:active{transform:scale(.96)}
+.ctl-btn svg{width:17px;height:17px}
+.ctl-btn.play-btn{width:36px;height:36px;margin-right:4px;border-radius:50%;background:#111;color:#fff}
+.ctl-btn.play-btn:hover{background:#000;color:#fff}
+.ctl-btn.play-btn svg{width:16px;height:16px}
+.time{display:inline-flex;gap:4px;margin-left:6px;font-size:12px;color:var(--text-2);font-variant-numeric:tabular-nums;white-space:nowrap}
+.time-sep{color:var(--text-3)}
+.volume-group{display:flex;align-items:center;gap:4px;margin-left:8px}
+.volume-slider{width:64px;height:3px;border-radius:99px;background:#e9e9e9;cursor:pointer;overflow:hidden}
+.volume-fill{height:100%;border-radius:inherit;background:#111}
+
+/* ░ current video info ░ */
+.watch-info{min-width:0}
+.video-title{font-size:20px;font-weight:600;line-height:1.35;letter-spacing:-.01em;color:var(--text);overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.video-meta{margin-top:6px;font-size:12px;line-height:1.6;color:var(--text-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.video-meta .sep{margin:0 5px;color:#ccc}
+
+/* ░ playlist ░ */
+.sidebar{min-width:0;min-height:0;display:flex;flex-direction:column;border-left:1px solid var(--line);padding-left:20px}
+.sidebar-head{flex:0 0 auto;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:2px 0 10px}
+.sidebar-head h2{font-size:13px;font-weight:600;display:flex;align-items:center;gap:7px}
+.count{font-size:11px;font-weight:500;color:var(--text-3);font-variant-numeric:tabular-nums}
+.icon-btn{width:28px;height:28px;border-radius:7px;display:inline-flex;align-items:center;justify-content:center;color:var(--text-3);transition:background .15s var(--ease),color .15s var(--ease)}
+.icon-btn:hover{background:var(--hover);color:var(--text)}
+.icon-btn svg{width:15px;height:15px}
+.sidebar-tools{flex:0 0 auto;display:flex;gap:6px;padding-bottom:8px}
+.search-box{flex:1;min-width:0}
+.search-box input{width:100%;height:32px;padding:0 10px;border:1px solid var(--line);border-radius:8px;background:#fff;font-size:12px;color:var(--text);outline:none;transition:border-color .15s var(--ease)}
+.search-box input::placeholder{color:var(--text-3)}
+.search-box input:focus{border-color:#bdbdbd}
+.toolbar-btn{flex:0 0 auto;height:32px;padding:0 9px;border:1px solid var(--line);border-radius:8px;background:#fff;font-size:11.5px;color:var(--text-2);white-space:nowrap;transition:background .15s var(--ease),color .15s var(--ease),border-color .15s var(--ease)}
+.toolbar-btn:hover{background:var(--hover);color:var(--text)}
+.toolbar-btn.active{background:#111;border-color:#111;color:#fff}
+.playlist-items{position:relative;flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;display:flex;flex-direction:column;gap:2px;padding:0 4px 8px 0;scrollbar-width:thin;scrollbar-color:#dcdcdc transparent}
+.playlist-items::-webkit-scrollbar{width:6px}
+.playlist-items::-webkit-scrollbar-track{background:transparent}
+.playlist-items::-webkit-scrollbar-thumb{background:#dcdcdc;border-radius:99px}
+.playlist-item{flex:0 0 auto;width:100%;display:grid;grid-template-columns:76px minmax(0,1fr);gap:10px;align-items:center;padding:6px 8px;border-radius:8px;text-align:left;transition:background .14s var(--ease)}
+.playlist-item:hover{background:var(--hover)}
+.playlist-item.active{background:var(--selected)}
+.pl-thumb{position:relative;width:100%;aspect-ratio:16/10;border-radius:5px;overflow:hidden;background:#f0f0f0;display:flex;align-items:center;justify-content:center;color:#bbb;font-size:15px}
+.pl-thumb img{width:100%;height:100%;object-fit:cover;display:block}
+.pl-placeholder{width:18px;height:18px;color:#c9c9c9}
+.pl-info{min-width:0;display:flex;flex-direction:column;gap:2px}
+.pl-name{font-size:12.5px;font-weight:500;line-height:1.45;color:var(--text);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere}
+.pl-meta{font-size:11px;color:var(--text-3);font-variant-numeric:tabular-nums}
+.playlist-empty{padding:24px 6px;font-size:12px;color:var(--text-3);text-align:center}
+
+/* ░ loading / empty / auth ░ */
+.loading{width:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;padding:48px 20px;text-align:center;color:var(--text-2)}
+.loading-spinner{width:22px;height:22px;border-radius:50%;border:2px solid #e5e5e5;border-top-color:#111;animation:spin .8s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}
-.empty-state .icon{font-size:40px;opacity:.6}
-.empty-state p,.loading p{font:800 20px/1.25 var(--display);color:var(--ink);letter-spacing:-.01em}
-.empty-state .hint{max-width:340px;font-size:13px;line-height:1.7;color:var(--muted)}
+.loading p{font-size:12.5px;color:var(--text-3)}
+.empty-state{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;text-align:center;padding:28px 20px;color:var(--text-2)}
+.empty-state .icon{font-size:26px;line-height:1;opacity:.4}
+.empty-state p{font-size:14px;font-weight:550;color:var(--text)}
+.empty-state .hint{font-size:12px;line-height:1.7;color:var(--text-3);max-width:340px}
+.auth-card{display:flex;gap:8px;justify-content:center;align-items:center;flex-wrap:wrap;margin-top:6px}
+.auth-card input{width:min(220px,100%);height:36px;padding:0 12px;border:1px solid var(--line);border-radius:8px;background:#fff;font-size:13px;outline:none}
+.auth-card input:focus{border-color:#111}
+.auth-card button{height:36px;padding:0 18px;border-radius:8px;background:#111;color:#fff;font-size:13px}
+.auth-card button:hover{background:#000}
 
-/* ░ masthead ░ */
-.screening-head{display:flex;align-items:center;justify-content:space-between;gap:16px}
-.brand-lockup{display:flex;align-items:center;gap:12px;min-width:0}
-.brand-mark{flex:0 0 auto;width:38px;height:38px;display:grid;place-items:center;border-radius:13px;background:linear-gradient(148deg,var(--amber),var(--amber-dark));color:#fff8ef;box-shadow:0 12px 26px rgba(125,66,34,.26)}
-.brand-mark svg{width:19px;height:19px}
-.brand-copy{display:flex;flex-direction:column;gap:4px;min-width:0}
-.brand-kicker{font:800 9px/1 var(--body);letter-spacing:.3em;text-transform:uppercase;color:var(--faint)}
-.brand-title{font:800 19px/1.05 var(--display);letter-spacing:-.01em;color:var(--ink)}
-.head-chips{display:flex;gap:8px;flex:0 0 auto}
-.head-chip{display:flex;flex-direction:column;gap:4px;padding:8px 13px;min-width:80px;border:1px solid var(--line);border-radius:14px;background:rgba(255,252,246,.72);box-shadow:0 4px 14px rgba(45,35,23,.05)}
-.head-chip span{font:800 8.5px/1 var(--body);letter-spacing:.18em;text-transform:uppercase;color:var(--faint)}
-.head-chip strong{font:800 12px/1.2 var(--body);color:var(--ink);max-width:128px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-variant-numeric:tabular-nums}
+/* ░ fullscreen ░ */
+#videoMain:fullscreen{width:100vw;height:100vh;padding:20px 24px;background:#fff;justify-content:center}
+#videoMain:fullscreen .watch-inner{max-width:min(100%,calc((100vh - 120px) * 1.7778));margin:0 auto}
+#videoMain:fullscreen .watch-info{display:none}
 
-/* ░ stage ░ */
-.hero-stage{position:relative;align-self:center;display:flex;flex-direction:column}
-.hero-stage::before{content:"";position:absolute;left:6%;right:6%;bottom:-5%;height:24%;background:radial-gradient(ellipse at 50% 0%,rgba(125,66,34,.34),transparent 72%);filter:blur(34px);z-index:0;pointer-events:none}
-.video-stage-card{position:relative;z-index:1;width:100%;max-width:1120px;margin:0 auto;overflow:hidden;border-radius:26px;background:var(--stage);border:1px solid rgba(23,21,20,.55);box-shadow:0 30px 70px rgba(12,10,8,.3)}
-.video-stage-card::before{content:"";position:absolute;inset:0;z-index:2;pointer-events:none;background:linear-gradient(180deg,rgba(255,252,246,.06),transparent 16%,transparent 74%,rgba(0,0,0,.4));border-radius:inherit}
-.video-wrapper{position:relative;width:100%;aspect-ratio:16/9;overflow:hidden;background:radial-gradient(circle at 50% 8%,rgba(181,115,58,.14),transparent 36%),var(--stage);cursor:pointer}
-.video-wrapper video{width:100%;height:100%;object-fit:contain;background:#000;display:block}
-.video-title-bar{position:absolute;top:0;left:0;right:0;z-index:4;padding:20px 24px 44px;display:flex;align-items:center;gap:10px;background:linear-gradient(180deg,rgba(0,0,0,.72),transparent);font:700 12.5px/1.3 var(--body);letter-spacing:.02em;color:rgba(255,250,242,.86);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;opacity:0;transform:translateY(-4px);transition:opacity .24s var(--ease),transform .24s var(--ease)}
-.video-title-bar::before{content:"";flex:0 0 auto;width:16px;height:2px;border-radius:99px;background:var(--amber-soft)}
-.video-wrapper:hover .video-title-bar,.video-title-bar.visible{opacity:1;transform:translateY(0)}
-.play-overlay{position:absolute;inset:0;z-index:4;display:flex;align-items:center;justify-content:center;pointer-events:none}
-.play-overlay-btn{width:88px;height:88px;border-radius:50%;display:grid;place-items:center;background:rgba(255,250,242,.95);color:#181310;box-shadow:0 22px 54px rgba(0,0,0,.36),0 0 0 1px rgba(255,250,242,.6),0 0 0 12px rgba(255,250,242,.10);opacity:0;transform:scale(.88);transition:opacity .22s var(--ease),transform .22s var(--ease)}
-.play-overlay-btn svg{width:32px;height:32px}
-.play-overlay-btn.show{opacity:1;transform:scale(1)}
-
-/* ░ floating control dock ░ */
-.video-controls{position:absolute;left:14px;right:14px;bottom:14px;z-index:5;padding:13px 16px 14px;border-radius:20px;border:1px solid rgba(255,250,242,.14);background:linear-gradient(180deg,rgba(20,18,16,.62),rgba(9,8,7,.9));backdrop-filter:blur(18px) saturate(1.15);box-shadow:0 18px 44px rgba(0,0,0,.36);opacity:0;transform:translateY(10px);transition:opacity .22s var(--ease),transform .22s var(--ease)}
-.video-stage-card:hover .video-controls,.video-controls.visible{opacity:1;transform:translateY(0)}
-.video-progress{position:relative;width:100%;height:5px;margin-bottom:13px;border-radius:999px;background:rgba(255,250,242,.16);cursor:pointer;overflow:visible;transition:height .18s var(--ease)}
-.video-progress::before{content:"";position:absolute;inset:-10px 0}
-.video-progress:hover{height:7px}
-.video-progress-buffer{position:absolute;inset:0 auto 0 0;height:100%;border-radius:inherit;background:rgba(255,250,242,.14)}
-.video-progress-fill{position:relative;height:100%;max-width:100%;border-radius:inherit;background:linear-gradient(90deg,var(--amber),var(--amber-soft));box-shadow:0 0 12px rgba(233,197,156,.32);transform-origin:left center;will-change:transform;transition:transform .08s linear}
-.video-progress-fill::after{content:"";position:absolute;right:-6px;top:50%;width:11px;height:11px;border-radius:50%;background:var(--paper-2);transform:translateY(-50%);opacity:0;box-shadow:0 6px 18px rgba(0,0,0,.34);transition:opacity .18s var(--ease)}
-.video-progress:hover .video-progress-fill::after{opacity:1}
-.controls-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:12px;align-items:center}
-.controls-left,.controls-right{display:flex;align-items:center;gap:7px;min-width:0;flex-wrap:wrap}
-.controls-right{justify-content:flex-end}
-.ctrl-btn{width:36px;height:36px;display:inline-flex;align-items:center;justify-content:center;border-radius:12px;border:1px solid rgba(255,250,242,.12);background:rgba(255,250,242,.07);color:rgba(255,250,242,.86);cursor:pointer;font-family:inherit;transition:background .18s var(--ease),border-color .18s var(--ease),transform .18s var(--ease),color .18s var(--ease)}
-.ctrl-btn svg{width:16px;height:16px;display:block}
-.ctrl-btn:hover{background:rgba(255,250,242,.16);border-color:rgba(255,250,242,.3);color:#fff;transform:translateY(-1px)}
-.ctrl-btn:active{transform:translateY(0) scale(.97)}
-.ctrl-btn:focus-visible,.toolbar-btn:focus-visible,.search-box input:focus-visible,.auth-card input:focus-visible,.auth-card button:focus-visible{outline:2px solid rgba(181,115,58,.5);outline-offset:3px}
-.ctrl-btn.play-btn{width:44px;height:44px;border:none;border-radius:14px;background:linear-gradient(180deg,#fffcf6,#eee2d2);color:#1c1815;box-shadow:0 12px 26px rgba(0,0,0,.3)}
-.ctrl-btn.play-btn svg{width:19px;height:19px}
-.ctrl-btn.play-btn:hover{background:#fffcf6;color:#1c1815}
-.time-display{margin-left:8px;font:700 11.5px/1 var(--body);letter-spacing:.04em;color:rgba(255,250,242,.66);font-variant-numeric:tabular-nums;white-space:nowrap}
-.volume-group{display:flex;align-items:center;gap:8px;padding:4px 9px 4px 4px;border-radius:999px;border:1px solid rgba(255,250,242,.1);background:rgba(255,250,242,.05)}
-.volume-group .ctrl-btn{width:28px;height:28px;border:none;background:transparent;border-radius:50%}
-.volume-slider{width:78px;height:4px;border-radius:999px;background:rgba(255,250,242,.18);cursor:pointer;overflow:hidden}
-.volume-fill{height:100%;max-width:100%;border-radius:inherit;background:linear-gradient(90deg,var(--amber),var(--amber-soft))}
-
-/* ░ now showing card ░ */
-.screening-info{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:20px;align-items:end;padding:2px 4px 0}
-.info-main{min-width:0}
-.stage-label{display:flex;align-items:center;gap:8px;margin-bottom:10px;font:800 9.5px/1 var(--body);letter-spacing:.24em;text-transform:uppercase;color:var(--faint)}
-.stage-label .pulse{width:7px;height:7px;border-radius:50%;background:var(--amber);box-shadow:0 0 0 4px rgba(181,115,58,.16)}
-.video-title{font:800 clamp(25px,3vw,40px)/1.04 var(--display);letter-spacing:-.03em;color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.video-meta{margin-top:9px;font-size:12.5px;line-height:1.6;color:var(--muted);word-break:break-all;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.info-side{display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end}
-.meta-pill{display:flex;flex-direction:column;gap:5px;padding:10px 14px;min-width:76px;border:1px solid var(--line);border-radius:16px;background:rgba(255,252,246,.7);box-shadow:0 6px 18px rgba(45,35,23,.05)}
-.meta-pill span{font:800 8.5px/1 var(--body);letter-spacing:.18em;text-transform:uppercase;color:var(--faint)}
-.meta-pill strong{font:800 13px/1.2 var(--body);color:var(--ink);font-variant-numeric:tabular-nums;white-space:nowrap}
-
-/* ░ playlist sidebar ░ */
-.playlist-sidebar{position:relative;min-width:0;border-left:1px solid var(--line);background:linear-gradient(180deg,rgba(230,219,204,.6),rgba(230,219,204,.32));display:flex;flex-direction:column;max-width:386px;transition:max-width .24s var(--ease),opacity .24s var(--ease),border-color .24s var(--ease)}
-.playlist-sidebar.collapsed{max-width:0;opacity:0;border-left-color:transparent;overflow:hidden}
-@supports selector(:has(*)){.app-container:has(.playlist-sidebar.collapsed){grid-template-columns:minmax(0,1fr) 0}}
-.sidebar-inner{display:flex;flex-direction:column;min-height:100%;padding:24px 20px 18px;gap:16px}
-.sidebar-header{display:flex;align-items:center;justify-content:space-between;gap:12px}
-.sidebar-heading{min-width:0}
-.sidebar-heading h2{font:800 26px/1 var(--display);letter-spacing:-.025em;display:flex;align-items:center;gap:8px}
-.count{font:800 10.5px/1 var(--body);color:var(--amber-dark);background:rgba(181,115,58,.12);border:1px solid rgba(181,115,58,.2);border-radius:999px;padding:4px 7px}
-.sidebar-heading p{margin-top:7px;font-size:12px;color:var(--muted);line-height:1.5}
-.sidebar-header .ctrl-btn{background:rgba(255,252,246,.8);border-color:var(--line);color:var(--muted)}
-.sidebar-header .ctrl-btn:hover{background:var(--ink);border-color:var(--ink);color:var(--paper-2)}
-.sidebar-toolbar{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:7px}
-.search-box{position:relative;min-width:0}
-.search-box::before{content:"";position:absolute;left:12px;top:50%;width:14px;height:14px;transform:translateY(-50%);background:no-repeat center/contain url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='rgba(155,142,127,0.95)' stroke-width='1.9' stroke-linecap='round'><circle cx='11' cy='11' r='6.4'/><path d='m15.8 15.8 3.6 3.6'/></svg>")}
-.search-box input{width:100%;height:38px;padding:0 10px 0 32px;border:1px solid var(--line);border-radius:13px;background:rgba(255,252,246,.8);font:inherit;font-size:12.5px;color:var(--ink);outline:none;transition:border-color .2s var(--ease),background .2s var(--ease),box-shadow .2s var(--ease)}
-.search-box input:focus{border-color:rgba(181,115,58,.5);background:var(--paper-2);box-shadow:0 0 0 3px rgba(181,115,58,.12)}
-.search-box input::placeholder{color:var(--faint)}
-.toolbar-btn{min-width:38px;height:38px;display:inline-flex;align-items:center;justify-content:center;padding:0 10px;border:1px solid var(--line);border-radius:13px;background:rgba(255,252,246,.8);color:var(--muted);font:800 10.5px/1 var(--body);letter-spacing:.04em;cursor:pointer;transition:background .18s var(--ease),border-color .18s var(--ease),color .18s var(--ease),transform .18s var(--ease)}
-.toolbar-btn svg{width:15px;height:15px}
-.toolbar-btn:hover{background:var(--paper-2);border-color:var(--line-strong);color:var(--ink);transform:translateY(-1px)}
-.toolbar-btn.active{background:var(--ink);border-color:var(--ink);color:var(--paper-2)}
-.playlist-items{flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;display:flex;flex-direction:column;gap:6px;padding:2px 4px 8px 0;mask-image:linear-gradient(to bottom,#000 0,#000 calc(100% - 24px),transparent 100%);-webkit-mask-image:linear-gradient(to bottom,#000 0,#000 calc(100% - 24px),transparent 100%)}
-.playlist-items::-webkit-scrollbar{width:5px}
-.playlist-items::-webkit-scrollbar-thumb{background:rgba(43,35,27,.2);border-radius:999px}
-.playlist-item{width:100%;display:grid;grid-template-columns:96px minmax(0,1fr) auto;gap:12px;align-items:center;padding:9px;border:1px solid transparent;border-radius:16px;background:transparent;color:inherit;text-align:left;cursor:pointer;position:relative;transition:background .18s var(--ease),border-color .18s var(--ease),box-shadow .18s var(--ease),transform .18s var(--ease)}
-.playlist-item:hover{background:rgba(255,252,246,.8);border-color:var(--line);transform:translateX(2px)}
-.playlist-item.active{background:var(--paper-2);border-color:rgba(43,35,27,.16);box-shadow:var(--shadow-soft)}
-.playlist-item.active::before{content:"";position:absolute;left:0;top:50%;width:3px;height:26px;border-radius:99px;background:var(--amber);transform:translateY(-50%)}
-.pl-thumb{position:relative;width:100%;aspect-ratio:16/10;border-radius:12px;overflow:hidden;background:linear-gradient(140deg,#ded2c2,#efe6d8);display:flex;align-items:center;justify-content:center;color:var(--amber-dark);font-size:16px;box-shadow:inset 0 0 0 1px rgba(43,35,27,.08)}
-.pl-thumb::after{content:"";position:absolute;inset:0;background:linear-gradient(160deg,rgba(255,252,246,.12),transparent 50%,rgba(20,16,12,.18));pointer-events:none}
-.pl-thumb img{width:100%;height:100%;object-fit:cover;transition:transform .3s var(--ease),filter .3s var(--ease)}
-.playlist-item:hover .pl-thumb img{transform:scale(1.05);filter:saturate(1.06)}
-.playlist-item.active .pl-thumb{box-shadow:inset 0 0 0 1px rgba(181,115,58,.42),0 6px 14px rgba(45,35,23,.1)}
-.pl-info{min-width:0;display:flex;flex-direction:column;gap:5px}
-.pl-name{font-size:13px;font-weight:800;letter-spacing:-.005em;color:var(--ink);line-height:1.4;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
-.pl-meta{font-size:11.5px;color:var(--muted);font-variant-numeric:tabular-nums}
-.pl-playing-icon{width:15px;height:13px;display:flex;align-items:flex-end;gap:2px;color:var(--amber)}
-.pl-playing-icon span{width:3px;border-radius:2px;background:currentColor;animation:eq .65s ease infinite alternate}
-.pl-playing-icon span:nth-child(2){animation-delay:.15s}
-.pl-playing-icon span:nth-child(3){animation-delay:.3s}
-@keyframes eq{to{height:13px}}
-
-/* ░ auth ░ */
-.auth-card{display:flex;gap:8px;justify-content:center;align-items:center;flex-wrap:wrap;margin-top:20px}
-.auth-card input{width:min(230px,100%);padding:12px 15px;border:1px solid var(--line);border-radius:14px;background:var(--paper-2);color:var(--ink);font:inherit;font-size:13px;outline:none;transition:border-color .2s var(--ease),box-shadow .2s var(--ease)}
-.auth-card input:focus{border-color:rgba(181,115,58,.5);box-shadow:0 0 0 3px rgba(181,115,58,.12)}
-.auth-card button{padding:12px 22px;border:none;border-radius:14px;background:linear-gradient(148deg,var(--amber),var(--amber-dark));color:#fff8ef;font:800 13.5px var(--body);cursor:pointer;box-shadow:0 10px 24px rgba(125,66,34,.24);transition:transform .18s var(--ease),box-shadow .18s var(--ease)}
-.auth-card button:hover{transform:translateY(-1px);box-shadow:0 14px 30px rgba(125,66,34,.3)}
-
-@media(max-width:1240px){
-  .app-container{grid-template-columns:1fr}
-  .video-main{grid-template-rows:auto auto auto}
-  .playlist-sidebar{border-left:none;border-top:1px solid var(--line);max-width:none}
-  .playlist-sidebar.collapsed{max-height:0}
-  .sidebar-inner{min-height:auto}
-  .playlist-items{max-height:420px}
-  @supports selector(:has(*)){.app-container:has(.playlist-sidebar.collapsed){grid-template-columns:1fr}}
-}
-@media(max-width:860px){
-  body{padding:14px}
-  .app-shell{border-radius:26px;min-height:calc(100vh - 28px)}
-  .app-shell::before{inset:10px;border-radius:20px}
-  .app-container{min-height:calc(100vh - 28px)}
-  .video-main{padding:20px;gap:16px}
-  .sidebar-inner{padding:20px}
-  .screening-info{grid-template-columns:1fr;gap:14px}
-  .info-side{justify-content:flex-start}
-  .head-chip{min-width:70px;padding:7px 10px}
+@media(max-width:900px){
+  html,body{height:auto}
+  body{overflow-y:auto}
+  .app{height:auto;min-height:100vh;overflow:visible;padding:16px}
+  .workspace{display:flex;flex-direction:column;gap:16px}
+  .watch{justify-content:flex-start}
+  .watch-inner{max-width:100%}
+  .sidebar{max-height:60vh;border-left:0;border-top:1px solid var(--line);padding:14px 0 0}
+  .playlist-items{max-height:min(420px,50vh)}
 }
 @media(max-width:560px){
-  body{padding:0}
-  .app-shell{min-height:100vh;border-radius:0;border-left:none;border-right:none}
-  .app-shell::before{display:none}
-  .app-container{min-height:100vh}
-  .video-main{padding:16px 14px;gap:14px}
-  .sidebar-inner{padding:16px 14px}
-  .head-chips{display:none}
-  .video-stage-card{border-radius:18px}
-  .video-controls{left:10px;right:10px;bottom:10px;padding:11px 12px;border-radius:16px}
-  .playlist-item{grid-template-columns:84px minmax(0,1fr);gap:10px}
-  .pl-playing-icon{display:none}
-  .controls-row{grid-template-columns:1fr;gap:8px}
-  .controls-right{justify-content:flex-start}
-  .volume-slider{width:64px}
-  .video-title{font-size:24px;white-space:normal}
+  .app{padding:12px}
+  .volume-slider{display:none}
+  .volume-group{margin-left:0}
+  .time{margin-left:2px;font-size:11px}
+  .ctl-btn{width:32px;height:32px}
+  .playlist-item{grid-template-columns:64px minmax(0,1fr);gap:8px}
+  .video-title{font-size:17px}
 }
-@media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
+@media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
 </style>
-<script src="/js/steam-theme-loader.js"></script>
 </head>
 <body>
 
-<div class="app-shell">
-  <div class="app-container" id="app">
-    <div class="video-main" id="videoMain">
+<div class="app" id="app">
+  <header class="app-header">
+    <div class="app-title">视频<span class="app-count" id="headTotal">0</span></div>
+    <button class="header-btn" id="sidebarBtn" type="button" aria-controls="sidebar" aria-expanded="true">播放列表</button>
+  </header>
+  <div class="workspace">
+    <main class="watch" id="videoMain">
       <div class="loading" id="loadingState">
         <div class="loading-spinner"></div>
-        <p>Loading...</p>
+        <p>加载中…</p>
       </div>
-    </div>
-    <aside class="playlist-sidebar" id="sidebar">
-      <div class="sidebar-inner">
-        <div class="sidebar-header">
-          <div class="sidebar-heading">
-            <h2>清单<span class="count" id="playlistCount"></span></h2>
-          </div>
-          <button class="ctrl-btn" id="toggleSidebarBtn" title="收起片单"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m7.2 7.2 9.6 9.6"/><path d="m16.8 7.2-9.6 9.6"/></svg></button>
-        </div>
-        <div class="sidebar-toolbar">
-          <div class="search-box">
-            <input type="text" id="searchInput" placeholder="搜索视频...">
-          </div>
-          <button class="toolbar-btn" id="sortNameBtn" title="Sort by name">A-Z</button>
-          <button class="toolbar-btn" id="sortDateBtn" title="按时间"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3.6" y="5.4" width="16.8" height="14.6" rx="3.2"/><path d="M8.2 3.4v3.4"/><path d="M15.8 3.4v3.4"/><path d="M3.6 10.4h16.8"/></svg></button>
-        </div>
-        <div class="playlist-items" id="playlistItems"></div>
+    </main>
+    <aside class="sidebar" id="sidebar">
+      <div class="sidebar-head">
+        <h2>播放列表 <span class="count" id="playlistCount"></span></h2>
+        <button class="icon-btn" id="toggleSidebarBtn" type="button" title="收起播放列表"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m6 6 12 12"/><path d="M18 6 6 18"/></svg></button>
       </div>
+      <div class="sidebar-tools">
+        <div class="search-box">
+          <input type="text" id="searchInput" placeholder="搜索视频">
+        </div>
+        <button class="toolbar-btn" id="sortNameBtn" type="button" title="按名称排序">名称</button>
+        <button class="toolbar-btn" id="sortDateBtn" type="button" title="按时间排序">时间</button>
+      </div>
+      <div class="playlist-items" id="playlistItems"></div>
     </aside>
   </div>
 </div>
@@ -233,9 +197,7 @@ body::before{content:"";position:fixed;inset:0;pointer-events:none;opacity:.5;ba
     volume: '<svg viewBox="0 0 24 24" aria-hidden="true" ' + stroked + '><path d="M4.6 9.4h2.8L11 6.2v11.6L7.4 14.6H4.6z" fill="currentColor" stroke="none"/><path d="M14.6 9.4a3.8 3.8 0 0 1 0 5.2"/><path d="M17.4 6.8a7.4 7.4 0 0 1 0 10.4"/></svg>',
     mute: '<svg viewBox="0 0 24 24" aria-hidden="true" ' + stroked + '><path d="M4.6 9.4h2.8L11 6.2v11.6L7.4 14.6H4.6z" fill="currentColor" stroke="none"/><path d="m15 9.4 5 5.2"/><path d="m20 9.4-5 5.2"/></svg>',
     subtitles: '<svg viewBox="0 0 24 24" aria-hidden="true" ' + stroked + '><rect x="3.2" y="5.4" width="17.6" height="13.2" rx="3.4"/><path d="M6.8 10.6h3.2"/><path d="M12.4 10.6h4.8"/><path d="M6.8 14.2h4.8"/><path d="M14 14.2h3.2"/></svg>',
-    playlist: '<svg viewBox="0 0 24 24" aria-hidden="true" ' + stroked + '><path d="M4.4 6.6h9.4"/><path d="M4.4 11.6h9.4"/><path d="M4.4 16.6h6.4"/><path d="m16.8 8.8 3.4 2.4-3.4 2.4z" fill="currentColor" stroke="none"/></svg>',
-    fullscreen: '<svg viewBox="0 0 24 24" aria-hidden="true" ' + stroked + '><path d="M4.4 9.4V4.6h4.8"/><path d="M19.6 9.4V4.6h-4.8"/><path d="M4.4 14.6v4.8h4.8"/><path d="M19.6 14.6v4.8h-4.8"/></svg>',
-    film: '<svg viewBox="0 0 24 24" aria-hidden="true" ' + stroked + '><rect x="3.4" y="4.4" width="17.2" height="15.2" rx="3"/><path d="M7.6 4.4v15.2"/><path d="M16.4 4.4v15.2"/><path d="M3.4 9.4h4.2"/><path d="M3.4 14.6h4.2"/><path d="M16.4 9.4h4.2"/><path d="M16.4 14.6h4.2"/></svg>'
+    fullscreen: '<svg viewBox="0 0 24 24" aria-hidden="true" ' + stroked + '><path d="M4.4 9.4V4.6h4.8"/><path d="M19.6 9.4V4.6h-4.8"/><path d="M4.4 14.6v4.8h4.8"/><path d="M19.6 14.6v4.8h-4.8"/></svg>'
   };
   let playlist = [];
   let filteredPlaylist = [];
@@ -245,7 +207,6 @@ body::before{content:"";position:fixed;inset:0;pointer-events:none;opacity:.5;ba
   let searchQuery = '';
   let sortBy = 'default';
   let sidebarOpen = true;
-  let controlsTimer = null;
   let progressFrame = null;
   let lastDisplayedSecond = -1;
   let video = null;
@@ -416,67 +377,46 @@ body::before{content:"";position:fixed;inset:0;pointer-events:none;opacity:.5;ba
   function renderPlayer() {
     const mainEl = document.getElementById('videoMain');
     mainEl.innerHTML = `
-      <header class="screening-head">
-        <div class="brand-lockup">
-          <span class="brand-mark" aria-hidden="true">${ICONS.film}</span>
-          <span class="brand-copy">
-            <span class="brand-kicker">Screening Room</span>
-            <span class="brand-title">放映室</span>
-          </span>
-        </div>
-        <div class="head-chips">
-          <div class="head-chip"><span>片单</span><strong id="headTotal">${playlist.length}</strong></div>
-          <div class="head-chip"><span>正在播放</span><strong id="headNow">—</strong></div>
-        </div>
-      </header>
-      <section class="hero-stage">
-        <div class="video-stage-card">
-          <div class="video-wrapper" id="videoWrapper">
-            <div class="video-title-bar" id="videoTitleBar">-</div>
+      <div class="watch-inner">
+        <section class="player">
+          <div class="stage is-paused" id="videoWrapper">
             <video id="video" preload="auto" playsinline></video>
-            <div class="play-overlay">
-              <div class="play-overlay-btn" id="playOverlay">${ICONS.play}</div>
+            <div class="play-overlay"><div class="play-overlay-btn" id="playOverlay">${ICONS.play}</div></div>
+            <div class="stage-notice" id="stageNotice" hidden></div>
+          </div>
+          <div class="controls" id="videoControls">
+            <div class="progress" id="progressBar">
+              <div class="progress-buffer" id="progressBuffer"></div>
+              <div class="progress-fill" id="progressFill"></div>
             </div>
-            <div class="video-controls" id="videoControls">
-              <div class="video-progress" id="progressBar">
-                <div class="video-progress-buffer" id="progressBuffer" style="width:0%"></div>
-                <div class="video-progress-fill" id="progressFill" style="transform:scaleX(0)"></div>
+            <div class="control-row">
+              <div class="control-left">
+                <button class="ctl-btn play-btn" id="playBtn" type="button" title="播放 / 暂停">${ICONS.play}</button>
+                <button class="ctl-btn" id="prevBtn" type="button" title="上一部">${ICONS.prev}</button>
+                <button class="ctl-btn" id="nextBtn" type="button" title="下一部">${ICONS.next}</button>
+                <span class="time"><span id="timeCurrent">0:00</span><span class="time-sep">/</span><span id="timeTotal">0:00</span></span>
+                <div class="volume-group">
+                  <button class="ctl-btn" id="volBtn" type="button" title="静音或恢复音量">${ICONS.volume}</button>
+                  <div class="volume-slider" id="volSlider"><div class="volume-fill" id="volFill" style="width:${volume * 100}%"></div></div>
+                </div>
               </div>
-              <div class="controls-row">
-                <div class="controls-left">
-                  <button class="ctrl-btn play-btn" id="playBtn" title="播放 / 暂停">${ICONS.play}</button>
-                  <button class="ctrl-btn" id="prevBtn" title="上一部">${ICONS.prev}</button>
-                  <button class="ctrl-btn" id="nextBtn" title="下一部">${ICONS.next}</button>
-                  <div class="volume-group">
-                    <button class="ctrl-btn" id="volBtn" title="静音或恢复音量">${ICONS.volume}</button>
-                    <div class="volume-slider" id="volSlider">
-                      <div class="volume-fill" id="volFill" style="width:${volume * 100}%"></div>
-                    </div>
-                  </div>
-                  <span class="time-display"><span id="timeCurrent">0:00</span> / <span id="timeTotal">0:00</span></span>
-                </div>
-                <div class="controls-right">
-                  <button class="ctrl-btn" id="subBtn" title="字幕">${ICONS.subtitles}</button>
-                  <button class="ctrl-btn" id="sidebarBtn" title="片单">${ICONS.playlist}</button>
-                  <button class="ctrl-btn" id="fullscreenBtn" title="全屏">${ICONS.fullscreen}</button>
-                </div>
+              <div class="control-right">
+                <button class="ctl-btn" id="subBtn" type="button" title="字幕">${ICONS.subtitles}</button>
+                <button class="ctl-btn" id="fullscreenBtn" type="button" title="全屏">${ICONS.fullscreen}</button>
               </div>
             </div>
           </div>
-        </div>
-      </section>
-      <section class="screening-info">
-        <div class="info-main">
-          <span class="stage-label"><span class="pulse"></span>Now Showing</span>
+        </section>
+        <section class="watch-info">
           <h1 class="video-title" id="videoHeading">—</h1>
-          <p class="video-meta" id="videoMetaLine">—</p>
-        </div>
-        <div class="info-side">
-          <div class="meta-pill"><span>大小</span><strong id="metaSize">—</strong></div>
-          <div class="meta-pill"><span>时长</span><strong id="metaDuration">—</strong></div>
-          <div class="meta-pill"><span>序号</span><strong id="metaIndex">—</strong></div>
-        </div>
-      </section>`;
+          <p class="video-meta">
+            <span id="videoMetaLine">—</span>
+            <span class="sep">·</span><span id="metaSize">—</span>
+            <span class="sep">·</span><span id="metaDuration">—</span>
+            <span class="sep">·</span><span id="metaIndex">—</span>
+          </p>
+        </section>
+      </div>`;
 
     video = document.getElementById('video');
     video.volume = volume;
@@ -484,16 +424,16 @@ body::before{content:"";position:fixed;inset:0;pointer-events:none;opacity:.5;ba
     updatePlaylistUI();
     bindEventsOnce();
     syncStaticUi();
-    if (!sidebarOpen) ui.sidebar.classList.add('collapsed');
   }
 
   function cacheUiRefs() {
+    ui.videoWrapper = document.getElementById('videoWrapper');
+    ui.stageNotice = document.getElementById('stageNotice');
     ui.videoControls = document.getElementById('videoControls');
     ui.progressBuffer = document.getElementById('progressBuffer');
     ui.progressFill = document.getElementById('progressFill');
     ui.playBtn = document.getElementById('playBtn');
     ui.playOverlay = document.getElementById('playOverlay');
-    ui.videoTitleBar = document.getElementById('videoTitleBar');
     ui.timeCurrent = document.getElementById('timeCurrent');
     ui.timeTotal = document.getElementById('timeTotal');
     ui.volBtn = document.getElementById('volBtn');
@@ -502,6 +442,7 @@ body::before{content:"";position:fixed;inset:0;pointer-events:none;opacity:.5;ba
     ui.playlistItems = document.getElementById('playlistItems');
     ui.sortNameBtn = document.getElementById('sortNameBtn');
     ui.sortDateBtn = document.getElementById('sortDateBtn');
+    ui.sidebarBtn = document.getElementById('sidebarBtn');
   }
 
   function renderPlaylistItems() {
@@ -510,16 +451,15 @@ body::before{content:"";position:fixed;inset:0;pointer-events:none;opacity:.5;ba
       const active = originalIndex === currentIndex;
       const thumbHtml = track.posterUrl
         ? `<img src="${escAttr(track.posterUrl)}" alt="" loading="lazy" decoding="async">`
-        : '\u{1F3AC}';
+        : '<svg class="pl-placeholder" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 7.4v9.2l7.6-4.6z" fill="currentColor"/></svg>';
       return `<button class="playlist-item${active ? ' active' : ''}" data-index="${originalIndex}" type="button">
         <span class="pl-thumb">${thumbHtml}</span>
         <span class="pl-info">
           <span class="pl-name">${escHtml(track.name)}</span>
-          <span class="pl-meta">${escHtml(formatSize(track.fileSize) || 'Video')}</span>
+          <span class="pl-meta">${escHtml(formatSize(track.fileSize) || '视频')}</span>
         </span>
-        ${active ? '<span class="pl-playing-icon"><span></span><span></span><span></span></span>' : ''}
       </button>`;
-    }).join('') || '<div class="empty-state" style="padding:20px;height:auto;min-height:auto"><p>无匹配结果</p></div>';
+    }).join('') || '<div class="playlist-empty">没有匹配的视频</div>';
   }
 
   function updatePlaylistUI() {
@@ -531,23 +471,16 @@ body::before{content:"";position:fixed;inset:0;pointer-events:none;opacity:.5;ba
     if (!ui.playlistItems) return;
     if (previousIndex >= 0) {
       const previous = ui.playlistItems.querySelector(`.playlist-item[data-index="${previousIndex}"]`);
-      if (previous) {
-        previous.classList.remove('active');
-        const icon = previous.querySelector('.pl-playing-icon');
-        if (icon) icon.remove();
-      }
+      if (previous) previous.classList.remove('active');
     }
     const active = ui.playlistItems.querySelector(`.playlist-item[data-index="${currentIndex}"]`);
-    if (!active) return;
-    active.classList.add('active');
-    if (!active.querySelector('.pl-playing-icon')) {
-      active.insertAdjacentHTML('beforeend', '<span class="pl-playing-icon"><span></span><span></span><span></span></span>');
-    }
+    if (active) active.classList.add('active');
   }
 
   function updatePlaylistMeta() {
     const countText = String(filteredPlaylist.length);
     if (ui.playlistCount) ui.playlistCount.textContent = countText;
+    setText('headTotal', String(playlist.length));
     if (ui.sortNameBtn) ui.sortNameBtn.classList.toggle('active', sortBy === 'name');
     if (ui.sortDateBtn) ui.sortDateBtn.classList.toggle('active', sortBy === 'date');
   }
@@ -555,6 +488,15 @@ body::before{content:"";position:fixed;inset:0;pointer-events:none;opacity:.5;ba
   function updatePlayBtn() {
     if (ui.playBtn) ui.playBtn.innerHTML = isPlaying ? ICONS.pause : ICONS.play;
     if (ui.playOverlay) ui.playOverlay.innerHTML = isPlaying ? ICONS.pause : ICONS.play;
+    if (ui.videoWrapper) ui.videoWrapper.classList.toggle('is-paused', !isPlaying);
+  }
+
+  function setStageNotice(message) {
+    if (!ui.stageNotice) return;
+    const hasMessage = Boolean(message);
+    ui.stageNotice.textContent = hasMessage ? message : '';
+    ui.stageNotice.hidden = !hasMessage;
+    if (ui.videoWrapper) ui.videoWrapper.classList.toggle('has-notice', hasMessage);
   }
 
   function updateProgressUi() {
@@ -595,24 +537,9 @@ body::before{content:"";position:fixed;inset:0;pointer-events:none;opacity:.5;ba
     else setTimeout(load, 600);
   }
 
-  function showPlayOverlay() {
-    if (!ui.playOverlay) return;
-    ui.playOverlay.classList.add('show');
-    setTimeout(() => ui.playOverlay.classList.remove('show'), prefersReducedMotion ? 0 : 380);
-  }
-
-  function showControls() {
-    if (ui.videoControls) ui.videoControls.classList.add('visible');
-    if (ui.videoTitleBar) ui.videoTitleBar.classList.add('visible');
-    clearTimeout(controlsTimer);
-    controlsTimer = setTimeout(() => {
-      if (isPlaying && ui.videoControls) ui.videoControls.classList.remove('visible');
-      if (isPlaying && ui.videoTitleBar) ui.videoTitleBar.classList.remove('visible');
-    }, 3000);
-  }
-
   function syncStaticUi() {
-    if (ui.sidebar) ui.sidebar.classList.toggle('collapsed', !sidebarOpen);
+    if (ui.app) ui.app.classList.toggle('no-sidebar', !sidebarOpen);
+    if (ui.sidebarBtn) ui.sidebarBtn.setAttribute('aria-expanded', sidebarOpen ? 'true' : 'false');
     volume = clampNumber(volume, 0.8, 0, 1);
     if (ui.volFill) ui.volFill.style.width = (volume * 100) + '%';
     if (ui.volBtn) ui.volBtn.innerHTML = volume === 0 ? ICONS.mute : ICONS.volume;
@@ -625,6 +552,11 @@ body::before{content:"";position:fixed;inset:0;pointer-events:none;opacity:.5;ba
     const previousIndex = currentIndex;
     currentIndex = idx;
     const track = playlist[idx];
+
+    isPlaying = false;
+    stopProgressLoop();
+    setStageNotice('');
+    updatePlayBtn();
 
     video.src = track.url;
     if (track.posterUrl) video.poster = track.posterUrl;
@@ -646,11 +578,8 @@ body::before{content:"";position:fixed;inset:0;pointer-events:none;opacity:.5;ba
       });
     }
 
-    if (ui.videoTitleBar) ui.videoTitleBar.textContent = track.name;
     setText('videoHeading', track.name);
     setText('videoMetaLine', track.fileName || track.name);
-    setText('headNow', track.name);
-    setText('headTotal', String(playlist.length));
     setText('metaSize', formatSize(track.fileSize) || '—');
     setText('metaDuration', '—');
     setText('metaIndex', (idx + 1) + ' / ' + playlist.length);
@@ -662,12 +591,14 @@ body::before{content:"";position:fixed;inset:0;pointer-events:none;opacity:.5;ba
 
     syncActivePlaylistItem(previousIndex);
     syncStaticUi();
-    showControls();
     scrollToActive();
     preloadAdjacentTrack();
 
     if (autoPlay) {
-      video.play().then(() => { isPlaying = true; updatePlayBtn(); startProgressLoop(); }).catch(() => {});
+      const playPromise = video.play();
+      if (playPromise && typeof playPromise.then === 'function') {
+        playPromise.then(function() { isPlaying = true; updatePlayBtn(); startProgressLoop(); }).catch(function() {});
+      }
     }
   }
 
@@ -717,11 +648,22 @@ body::before{content:"";position:fixed;inset:0;pointer-events:none;opacity:.5;ba
     if (sortBy === 'name') filteredPlaylist.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
     else if (sortBy === 'date') filteredPlaylist.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
     updatePlaylistUI();
+    scrollToActive();
   }
 
   function scrollToActive() {
-    const active = ui.playlistItems && ui.playlistItems.querySelector('.playlist-item.active');
-    if (active) active.scrollIntoView({ block: 'nearest', behavior: prefersReducedMotion ? 'auto' : 'smooth' });
+    const list = ui.playlistItems;
+    if (!list || !list.clientHeight) return;
+    const active = list.querySelector('.playlist-item.active');
+    if (!active) return;
+    const pad = 8;
+    const top = active.offsetTop;
+    const bottom = top + active.offsetHeight;
+    if (top < list.scrollTop + pad) {
+      list.scrollTop = Math.max(0, top - pad);
+    } else if (bottom > list.scrollTop + list.clientHeight - pad) {
+      list.scrollTop = bottom - list.clientHeight + pad;
+    }
   }
 
   function bindEventsOnce() {
@@ -749,6 +691,7 @@ body::before{content:"";position:fixed;inset:0;pointer-events:none;opacity:.5;ba
         sidebarOpen = !sidebarOpen;
         saveSettings();
         syncStaticUi();
+        scrollToActive();
         return;
       }
       if (e.target.closest('#toggleSidebarBtn')) {
@@ -805,47 +748,40 @@ body::before{content:"";position:fixed;inset:0;pointer-events:none;opacity:.5;ba
     ui.app.addEventListener('click', function(e) {
       const wrapper = e.target.closest('#videoWrapper');
       if (!wrapper) return;
-      if (e.target.closest('.video-controls')) return;
       togglePlay();
-      showPlayOverlay();
-      showControls();
     });
 
     ui.app.addEventListener('dblclick', function(e) {
       const wrapper = e.target.closest('#videoWrapper');
       if (!wrapper) return;
-      if (e.target.closest('.video-controls')) return;
       toggleFullscreen();
     });
 
-    document.getElementById('videoMain').addEventListener('mousemove', showControls);
-    document.getElementById('videoMain').addEventListener('mouseleave', function() {
-      clearTimeout(controlsTimer);
-      if (ui.videoControls && isPlaying) ui.videoControls.classList.remove('visible');
-      if (ui.videoTitleBar && isPlaying) ui.videoTitleBar.classList.remove('visible');
+    window.addEventListener('resize', function() {
+      requestAnimationFrame(scrollToActive);
     });
 
     document.addEventListener('keydown', function(e) {
       if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
       switch(e.code) {
         case 'Space':
-          e.preventDefault(); togglePlay(); showPlayOverlay(); showControls(); break;
+          e.preventDefault(); togglePlay(); break;
         case 'ArrowRight':
           e.preventDefault();
           if (video) video.currentTime = Math.min(video.duration || 0, video.currentTime + 5);
-          updateProgressUi(); showControls(); break;
+          updateProgressUi(); break;
         case 'ArrowLeft':
           e.preventDefault();
           if (video) video.currentTime = Math.max(0, video.currentTime - 5);
-          updateProgressUi(); showControls(); break;
+          updateProgressUi(); break;
         case 'ArrowUp':
           e.preventDefault();
           volume = Math.min(1, volume + 0.1); if (video) video.volume = volume;
-          saveSettings(); syncStaticUi(); showControls(); break;
+          saveSettings(); syncStaticUi(); break;
         case 'ArrowDown':
           e.preventDefault();
           volume = Math.max(0, volume - 0.1); if (video) video.volume = volume;
-          saveSettings(); syncStaticUi(); showControls(); break;
+          saveSettings(); syncStaticUi(); break;
         case 'KeyF':
           e.preventDefault(); toggleFullscreen(); break;
         case 'KeyN':
@@ -873,11 +809,25 @@ body::before{content:"";position:fixed;inset:0;pointer-events:none;opacity:.5;ba
       video.addEventListener('loadedmetadata', function() {
         if (ui.timeTotal) ui.timeTotal.textContent = formatTime(video.duration);
         setText('metaDuration', formatTime(video.duration));
+        if (!video.videoWidth) {
+          setStageNotice('当前浏览器无法显示这个视频的画面，只能播放声音。这通常是 HEVC/H.265 等编码不受支持导致的，请转码为 H.264 的 MP4 后重试。');
+        }
         syncStaticUi();
       });
+      video.addEventListener('resize', function() {
+        if (video.videoWidth > 0) setStageNotice('');
+      });
+      video.addEventListener('error', function() {
+        const code = video.error ? video.error.code : 0;
+        let message = '无法播放这个视频。';
+        if (code === 4) message = '当前浏览器不支持这个视频的格式或编码（可能是 HEVC/H.265），请转码为 H.264 的 MP4 后重试。';
+        else if (code === 3) message = '视频解码失败，可能是文件损坏或编码不受支持。';
+        else if (code === 2) message = '视频加载失败，请检查网络后重试。';
+        setStageNotice(message);
+      });
       video.addEventListener('ended', playNext);
-      video.addEventListener('play', function() { isPlaying = true; updatePlayBtn(); startProgressLoop(); showControls(); });
-      video.addEventListener('pause', function() { isPlaying = false; updatePlayBtn(); stopProgressLoop(); showControls(); });
+      video.addEventListener('play', function() { isPlaying = true; updatePlayBtn(); startProgressLoop(); });
+      video.addEventListener('pause', function() { isPlaying = false; updatePlayBtn(); stopProgressLoop(); });
     }
     attachVideoEvents();
   }
