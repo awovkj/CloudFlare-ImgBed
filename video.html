@@ -52,6 +52,12 @@ button:focus-visible,input:focus-visible{outline:2px solid #111;outline-offset:2
 .play-overlay-btn svg{width:22px;height:22px}
 .stage-notice{position:absolute;left:50%;top:50%;z-index:3;transform:translate(-50%,-50%);width:min(420px,calc(100% - 40px));padding:14px 16px;border-radius:10px;background:rgba(17,17,17,.86);color:#fff;font-size:12.5px;line-height:1.65;text-align:center}
 .stage-notice[hidden]{display:none}
+.stage-notice-actions{display:flex;justify-content:center;flex-wrap:wrap;gap:8px;margin-top:10px}
+.stage-notice-btn{height:28px;padding:0 11px;border:1px solid rgba(255,255,255,.3);border-radius:7px;background:rgba(255,255,255,.08);color:#fff;font-size:12px;white-space:nowrap;transition:background .15s var(--ease)}
+.stage-notice-btn:hover{background:rgba(255,255,255,.2)}
+.stage-notice-btn.primary{border-color:#fff;background:#fff;color:#111}
+.stage-notice-btn.primary:hover{background:#e8e8e8}
+.stage-notice-btn:disabled{opacity:.45;cursor:default}
 
 /* ░ controls ░ */
 .controls{display:flex;flex-direction:column;gap:4px}
@@ -66,6 +72,8 @@ button:focus-visible,input:focus-visible{outline:2px solid #111;outline-offset:2
 .ctl-btn:hover{background:var(--hover);color:#000}
 .ctl-btn:active{transform:scale(.96)}
 .ctl-btn svg{width:17px;height:17px}
+.ctl-btn:disabled{opacity:.35;cursor:default}
+.ctl-btn:disabled:hover{background:none;color:#333}
 .ctl-btn.play-btn{width:36px;height:36px;margin-right:4px;border-radius:50%;background:#111;color:#fff}
 .ctl-btn.play-btn:hover{background:#000;color:#fff}
 .ctl-btn.play-btn svg{width:16px;height:16px}
@@ -126,6 +134,8 @@ button:focus-visible,input:focus-visible{outline:2px solid #111;outline-offset:2
 .auth-card input:focus{border-color:#111}
 .auth-card button{height:36px;padding:0 18px;border-radius:8px;background:#111;color:#fff;font-size:13px}
 .auth-card button:hover{background:#000}
+.retry-btn{height:32px;padding:0 14px;border:1px solid var(--line-2);border-radius:8px;background:#fff;font-size:12px;color:var(--text)}
+.retry-btn:hover{background:var(--hover)}
 
 /* ░ fullscreen ░ */
 #videoMain:fullscreen{width:100vw;height:100vh;padding:20px 24px;background:#fff;justify-content:center}
@@ -185,6 +195,7 @@ button:focus-visible,input:focus-visible{outline:2px solid #111;outline-offset:2
   </div>
 </div>
 
+<script src="/js/video-subtitle.js"></script>
 <script>
 (function(){
   const prefersReducedMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -210,6 +221,16 @@ button:focus-visible,input:focus-visible{outline:2px solid #111;outline-offset:2
   let progressFrame = null;
   let lastDisplayedSecond = -1;
   let video = null;
+  let subtitleLoadToken = 0;
+  let subtitleObjectUrl = '';
+  let playbackDiagnosisToken = 0;
+  let transcodeJob = null;
+  let transcodeResult = null;
+  const TRANSCODE_SIZE_LIMIT = 1024 * 1024 * 1024;
+  const FFMPEG_CORE_MIRRORS = [
+    'https://unpkg.com/@ffmpeg/core@0.12.10/dist/umd/',
+    'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/umd/'
+  ];
   const preloadVideo = document.createElement('video');
   preloadVideo.preload = 'metadata';
 
@@ -325,8 +346,19 @@ button:focus-visible,input:focus-visible{outline:2px solid #111;outline-offset:2
       posterUrl: safeSameOriginUrl(source.posterUrl),
       subtitleUrl: safeSameOriginUrl(source.subtitleUrl),
       fileSize: clampNumber(source.fileSize, 0, 0, Number.MAX_SAFE_INTEGER),
+      fileSizeBytes: resolveFileSizeBytes(source),
       timestamp: clampNumber(source.timestamp, 0, 0, Number.MAX_SAFE_INTEGER)
     };
+  }
+
+  // 视频列表的 fileSize 是旧字段（单位 MB），fileSizeBytes 才是字节数。
+  // 两者都兼容：优先用字节，缺失时按 MB 换算，避免把 1.5MB 显示成 "0 KB"。
+  function resolveFileSizeBytes(source) {
+    const bytes = Number(source && source.fileSizeBytes);
+    if (Number.isFinite(bytes) && bytes > 0) return Math.floor(bytes);
+    const mb = Number(source && source.fileSize);
+    if (Number.isFinite(mb) && mb > 0) return Math.floor(mb * 1024 * 1024);
+    return 0;
   }
 
   function showEmptyState(container, icon, title, hint) {
@@ -443,6 +475,7 @@ button:focus-visible,input:focus-visible{outline:2px solid #111;outline-offset:2
     ui.sortNameBtn = document.getElementById('sortNameBtn');
     ui.sortDateBtn = document.getElementById('sortDateBtn');
     ui.sidebarBtn = document.getElementById('sidebarBtn');
+    ui.subBtn = document.getElementById('subBtn');
   }
 
   function renderPlaylistItems() {
@@ -456,7 +489,7 @@ button:focus-visible,input:focus-visible{outline:2px solid #111;outline-offset:2
         <span class="pl-thumb">${thumbHtml}</span>
         <span class="pl-info">
           <span class="pl-name">${escHtml(track.name)}</span>
-          <span class="pl-meta">${escHtml(formatSize(track.fileSize) || '视频')}</span>
+          <span class="pl-meta">${escHtml(formatSize(track.fileSizeBytes) || '视频')}</span>
         </span>
       </button>`;
     }).join('') || '<div class="playlist-empty">没有匹配的视频</div>';
@@ -491,12 +524,345 @@ button:focus-visible,input:focus-visible{outline:2px solid #111;outline-offset:2
     if (ui.videoWrapper) ui.videoWrapper.classList.toggle('is-paused', !isPlaying);
   }
 
-  function setStageNotice(message) {
+  function setStageNotice(message, actions) {
     if (!ui.stageNotice) return;
     const hasMessage = Boolean(message);
-    ui.stageNotice.textContent = hasMessage ? message : '';
+    ui.stageNotice.textContent = '';
+    if (hasMessage) {
+      const textEl = document.createElement('div');
+      textEl.textContent = message;
+      ui.stageNotice.appendChild(textEl);
+      if (Array.isArray(actions) && actions.length) {
+        const row = document.createElement('div');
+        row.className = 'stage-notice-actions';
+        actions.forEach(function(action) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'stage-notice-btn' + (action.primary ? ' primary' : '');
+          btn.textContent = action.label;
+          btn.dataset.noticeAction = action.action;
+          row.appendChild(btn);
+        });
+        ui.stageNotice.appendChild(row);
+      }
+    }
     ui.stageNotice.hidden = !hasMessage;
     if (ui.videoWrapper) ui.videoWrapper.classList.toggle('has-notice', hasMessage);
+  }
+
+  // ── 字幕：.srt / .ass / 带 HTML 标签的 .vtt 统一转成干净的 WebVTT ─────────
+  function setSubtitleButtonState(available, title) {
+    if (!ui.subBtn) return;
+    ui.subBtn.disabled = !available;
+    ui.subBtn.title = available ? (title || '字幕') : (title || '此视频没有字幕');
+  }
+
+  function clearSubtitleTrack() {
+    subtitleLoadToken += 1;
+    if (subtitleObjectUrl) {
+      try { URL.revokeObjectURL(subtitleObjectUrl); } catch (e) {}
+      subtitleObjectUrl = '';
+    }
+    if (video) {
+      while (video.firstChild) video.removeChild(video.firstChild);
+    }
+    setSubtitleButtonState(false);
+  }
+
+  function requestSubtitleTrack(track) {
+    const token = subtitleLoadToken;
+    if (!track || !track.subtitleUrl || !window.VideoSubtitle) {
+      setSubtitleButtonState(false);
+      return;
+    }
+    setSubtitleButtonState(true, '字幕加载中…');
+    fetch(track.subtitleUrl, { headers: createAuthHeaders() })
+      .then(function(res) {
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        return res.arrayBuffer();
+      })
+      .then(function(buffer) {
+        if (token !== subtitleLoadToken) return;
+        const text = window.VideoSubtitle.decodeBytes(buffer);
+        const vtt = window.VideoSubtitle.convertToWebVtt(text);
+        if (!vtt) throw new Error('字幕格式无法识别');
+        subtitleObjectUrl = URL.createObjectURL(new Blob([vtt], { type: 'text/vtt' }));
+        const trackEl = document.createElement('track');
+        trackEl.kind = 'subtitles';
+        trackEl.src = subtitleObjectUrl;
+        trackEl.srclang = 'zh';
+        trackEl.label = '字幕';
+        trackEl.default = true;
+        video.appendChild(trackEl);
+        if (trackEl.track) trackEl.track.mode = 'showing';
+        else if (video.textTracks.length) video.textTracks[video.textTracks.length - 1].mode = 'showing';
+        setSubtitleButtonState(true, '字幕');
+      })
+      .catch(function(err) {
+        if (token !== subtitleLoadToken) return;
+        console.warn('字幕加载失败:', err);
+        setSubtitleButtonState(false, '字幕加载失败');
+      });
+  }
+
+  // ── 不支持的编码：在浏览器内用 ffmpeg.wasm 转成 H.264 MP4 后播放 ──────────
+  let ffmpegScriptPromise = null;
+  let ffmpegCorePromise = null;
+
+  function loadScriptOnce(src) {
+    return new Promise(function(resolve, reject) {
+      const script = document.createElement('script');
+      script.src = src;
+      script.async = true;
+      script.onload = function() { resolve(); };
+      script.onerror = function() { reject(new Error('转码组件加载失败：' + src)); };
+      document.head.appendChild(script);
+    });
+  }
+
+  function loadFFmpegClass() {
+    if (window.FFmpegWASM && window.FFmpegWASM.FFmpeg) return Promise.resolve(window.FFmpegWASM.FFmpeg);
+    if (!ffmpegScriptPromise) {
+      ffmpegScriptPromise = loadScriptOnce('/js/vendor/ffmpeg/ffmpeg.js').then(function() {
+        if (!window.FFmpegWASM || !window.FFmpegWASM.FFmpeg) throw new Error('转码组件加载失败');
+        return window.FFmpegWASM.FFmpeg;
+      }).catch(function(err) {
+        ffmpegScriptPromise = null;
+        throw err;
+      });
+    }
+    return ffmpegScriptPromise;
+  }
+
+  function fetchBlobUrl(url) {
+    return fetch(url).then(function(res) {
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      return res.blob();
+    }).then(function(blob) {
+      return URL.createObjectURL(blob);
+    });
+  }
+
+  function loadFFmpegCore() {
+    if (ffmpegCorePromise) return ffmpegCorePromise;
+    ffmpegCorePromise = (async function() {
+      let lastError = null;
+      for (let i = 0; i < FFMPEG_CORE_MIRRORS.length; i += 1) {
+        const base = FFMPEG_CORE_MIRRORS[i];
+        try {
+          const urls = await Promise.all([
+            fetchBlobUrl(base + 'ffmpeg-core.js'),
+            fetchBlobUrl(base + 'ffmpeg-core.wasm')
+          ]);
+          return { coreURL: urls[0], wasmURL: urls[1] };
+        } catch (err) {
+          lastError = err;
+        }
+      }
+      ffmpegCorePromise = null;
+      throw new Error('转码内核下载失败，请检查网络连接' + (lastError ? '（' + lastError.message + '）' : ''));
+    })();
+    return ffmpegCorePromise;
+  }
+
+  function codecNoticeActions(track) {
+    const actions = [];
+    if (!track || !track.fileSizeBytes || track.fileSizeBytes <= TRANSCODE_SIZE_LIMIT) {
+      actions.push({ action: 'transcode', label: '在浏览器中转码播放', primary: true });
+    }
+    actions.push({ action: 'download', label: '下载原文件' });
+    actions.push({ action: 'retry', label: '重试' });
+    return actions;
+  }
+
+  function showCodecNotice(track, detail) {
+    let message = '当前浏览器无法播放这个视频的编码（可能是 HEVC/H.265）。';
+    if (detail) message += detail + '。';
+    if (track && track.fileSizeBytes && track.fileSizeBytes > TRANSCODE_SIZE_LIMIT) {
+      message += '文件超过 1GB，请在本地转码为 H.264 的 MP4 后再上传，或直接下载原文件。';
+    } else {
+      message += '可以在浏览器内转码为 H.264 后播放，或下载原文件。';
+    }
+    setStageNotice(message, codecNoticeActions(track));
+  }
+
+  function downloadCurrentVideo() {
+    const track = playlist[currentIndex];
+    if (!track) return;
+    const url = track.url + (track.url.indexOf('?') === -1 ? '?' : '&') + 'download=1';
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = track.fileName || track.name || 'video';
+    link.rel = 'noopener';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  }
+
+  function cancelTranscode(showNotice) {
+    const job = transcodeJob;
+    if (!job) return;
+    transcodeJob = null;
+    job.cancelled = true;
+    try { if (job.ffmpeg) job.ffmpeg.terminate(); } catch (e) {}
+    if (showNotice) showCodecNotice(playlist[currentIndex]);
+  }
+
+  async function startTranscode() {
+    if (!video) return;
+    if (transcodeJob) return;
+    const track = playlist[currentIndex];
+    if (!track) return;
+    if (track.fileSizeBytes && track.fileSizeBytes > TRANSCODE_SIZE_LIMIT) {
+      setStageNotice('这个视频超过 1GB，浏览器内转码可能占用过多内存，请先下载后转码。', codecNoticeActions(track));
+      return;
+    }
+    const job = { index: currentIndex, cancelled: false, ffmpeg: null };
+    transcodeJob = job;
+    setStageNotice('正在准备浏览器内转码…', [{ action: 'transcode-cancel', label: '取消' }]);
+
+    try {
+      const FFmpegClass = await loadFFmpegClass();
+      if (transcodeJob !== job) return;
+      setStageNotice('正在加载转码内核（首次约 30MB）…', [{ action: 'transcode-cancel', label: '取消' }]);
+      const core = await loadFFmpegCore();
+      if (transcodeJob !== job) return;
+
+      const ffmpeg = new FFmpegClass();
+      job.ffmpeg = ffmpeg;
+      ffmpeg.on('progress', function(ev) {
+        if (transcodeJob !== job) return;
+        const ratio = ev && typeof ev.progress === 'number' ? ev.progress : 0;
+        const percent = Math.max(0, Math.min(99, Math.round(ratio * 100)));
+        setStageNotice('正在转码为 H.264 MP4… ' + percent + '%', [{ action: 'transcode-cancel', label: '取消' }]);
+      });
+      await ffmpeg.load({ coreURL: core.coreURL, wasmURL: core.wasmURL });
+      if (transcodeJob !== job) return;
+
+      setStageNotice('正在读取视频文件…', [{ action: 'transcode-cancel', label: '取消' }]);
+      const res = await fetch(track.url, { headers: createAuthHeaders() });
+      if (!res.ok) throw new Error('视频文件读取失败（HTTP ' + res.status + '）');
+      const input = new Uint8Array(await res.arrayBuffer());
+      if (transcodeJob !== job) return;
+
+      const extMatch = /\.([a-zA-Z0-9]{1,5})$/.exec(track.fileName || track.name || '');
+      const inputName = 'input' + (extMatch ? '.' + extMatch[1].toLowerCase() : '.mp4');
+      await ffmpeg.writeFile(inputName, input);
+      setStageNotice('正在转码为 H.264 MP4… 0%', [{ action: 'transcode-cancel', label: '取消' }]);
+      const code = await ffmpeg.exec([
+        '-i', inputName,
+        '-map', '0:v:0',
+        '-map', '0:a:0?',
+        '-c:v', 'libx264',
+        '-preset', 'veryfast',
+        '-crf', '26',
+        '-pix_fmt', 'yuv420p',
+        '-c:a', 'aac',
+        '-b:a', '128k',
+        '-movflags', '+faststart',
+        'output.mp4'
+      ]);
+      if (transcodeJob !== job) return;
+      if (code !== 0) throw new Error('转码失败（ffmpeg 退出码 ' + code + '）');
+
+      const output = await ffmpeg.readFile('output.mp4');
+      if (transcodeJob !== job) return;
+      if (!output || !output.length) throw new Error('转码失败：没有输出文件');
+
+      if (transcodeResult && transcodeResult.index === currentIndex && transcodeResult.url) {
+        try { URL.revokeObjectURL(transcodeResult.url); } catch (e) {}
+      }
+      const blob = new Blob([output], { type: 'video/mp4' });
+      const url = URL.createObjectURL(blob);
+      transcodeResult = { index: currentIndex, url: url };
+
+      video.src = url;
+      video.load();
+      setStageNotice('');
+      const played = video.play();
+      if (played && typeof played.then === 'function') {
+        played.then(function() { isPlaying = true; updatePlayBtn(); startProgressLoop(); }).catch(function() {});
+      }
+    } catch (err) {
+      if (transcodeJob !== job) return;
+      console.warn('浏览器内转码失败:', err);
+      showCodecNotice(track, err && err.message ? err.message : '转码失败');
+    } finally {
+      if (transcodeJob === job) {
+        transcodeJob = null;
+        if (job.ffmpeg) {
+          try { await job.ffmpeg.terminate(); } catch (e) {}
+        }
+      }
+    }
+  }
+
+  function handleNoticeAction(action) {
+    if (action === 'transcode') { startTranscode(); return; }
+    if (action === 'transcode-cancel') { cancelTranscode(true); return; }
+    if (action === 'retry') { loadTrack(currentIndex, true); return; }
+    if (action === 'download') { downloadCurrentVideo(); return; }
+  }
+
+  async function diagnoseVideoError() {
+    if (!video) return;
+    const track = playlist[currentIndex];
+    if (!track) return;
+    const token = ++playbackDiagnosisToken;
+    const code = video.error ? video.error.code : 0;
+    const retryActions = [{ action: 'retry', label: '重试' }, { action: 'download', label: '下载原文件' }];
+
+    if (code === 2) {
+      setStageNotice('视频加载失败，请检查网络连接后重试。', retryActions);
+      return;
+    }
+
+    setStageNotice('正在检查视频文件…');
+    let status = 0;
+    let contentType = '';
+    try {
+      const res = await fetch(track.url, { method: 'HEAD', headers: createAuthHeaders() });
+      status = res.status;
+      contentType = (res.headers.get('content-type') || '').toLowerCase();
+    } catch (e) {
+      // 跨域跳转（外链渠道）时 HEAD 可能被 CORS 拦截，无法据此区分网络与编码问题
+    }
+    if (token !== playbackDiagnosisToken) return;
+
+    if (status === 401) {
+      setStageNotice('视频文件需要认证，请重新输入访问密码。', retryActions);
+      return;
+    }
+    if (status === 403) {
+      setStageNotice('没有权限访问这个视频文件（HTTP 403）。', retryActions);
+      return;
+    }
+    if (status === 404) {
+      setStageNotice('视频文件不存在（HTTP 404），可能已被删除或移动。', retryActions);
+      return;
+    }
+    if (status >= 500) {
+      setStageNotice('视频服务暂时不可用（HTTP ' + status + '），请稍后重试。', retryActions);
+      return;
+    }
+    if (status >= 400) {
+      setStageNotice('视频文件请求失败（HTTP ' + status + '）。', retryActions);
+      return;
+    }
+    if (status >= 200 && status < 300 && contentType.indexOf('text/html') === 0) {
+      setStageNotice('视频地址返回的是网页而不是视频文件，请检查文件路由是否已正确部署。', retryActions);
+      return;
+    }
+
+    if (code === 4 || code === 3 || (status >= 200 && status < 300 && !video.videoWidth)) {
+      showCodecNotice(track);
+      return;
+    }
+    if (!status) {
+      setStageNotice('视频加载失败，请检查网络连接后重试。', retryActions);
+      return;
+    }
+    setStageNotice('无法播放这个视频。', retryActions);
   }
 
   function updateProgressUi() {
@@ -558,29 +924,24 @@ button:focus-visible,input:focus-visible{outline:2px solid #111;outline-offset:2
     setStageNotice('');
     updatePlayBtn();
 
+    playbackDiagnosisToken += 1;
+    cancelTranscode(false);
+    clearSubtitleTrack();
+
     video.src = track.url;
     if (track.posterUrl) video.poster = track.posterUrl;
     else video.removeAttribute('poster');
 
-    while (video.firstChild) video.removeChild(video.firstChild);
-
-    if (track.subtitleUrl) {
-      const trackEl = document.createElement('track');
-      trackEl.kind = 'subtitles';
-      trackEl.src = track.subtitleUrl;
-      trackEl.srclang = 'zh';
-      trackEl.label = 'Subtitles';
-      trackEl.default = true;
-      video.appendChild(trackEl);
-      video.addEventListener('loadedmetadata', function enableSub() {
-        if (video.textTracks.length > 0) video.textTracks[0].mode = 'showing';
-        video.removeEventListener('loadedmetadata', enableSub);
-      });
+    if (transcodeResult && transcodeResult.index !== idx) {
+      try { URL.revokeObjectURL(transcodeResult.url); } catch (e) {}
+      transcodeResult = null;
     }
+
+    requestSubtitleTrack(track);
 
     setText('videoHeading', track.name);
     setText('videoMetaLine', track.fileName || track.name);
-    setText('metaSize', formatSize(track.fileSize) || '—');
+    setText('metaSize', formatSize(track.fileSizeBytes) || '—');
     setText('metaDuration', '—');
     setText('metaIndex', (idx + 1) + ' / ' + playlist.length);
     lastDisplayedSecond = -1;
@@ -671,6 +1032,11 @@ button:focus-visible,input:focus-visible{outline:2px solid #111;outline-offset:2
     ui.mounted = true;
 
     ui.app.addEventListener('click', function(e) {
+      const noticeAction = e.target.closest('[data-notice-action]');
+      if (noticeAction) {
+        handleNoticeAction(noticeAction.dataset.noticeAction);
+        return;
+      }
       const playlistItem = e.target.closest('.playlist-item');
       if (playlistItem && ui.playlistItems && ui.playlistItems.contains(playlistItem)) {
         const idx = parseInt(playlistItem.dataset.index, 10);
@@ -748,6 +1114,7 @@ button:focus-visible,input:focus-visible{outline:2px solid #111;outline-offset:2
     ui.app.addEventListener('click', function(e) {
       const wrapper = e.target.closest('#videoWrapper');
       if (!wrapper) return;
+      if (e.target.closest('.stage-notice')) return;
       togglePlay();
     });
 
@@ -810,7 +1177,7 @@ button:focus-visible,input:focus-visible{outline:2px solid #111;outline-offset:2
         if (ui.timeTotal) ui.timeTotal.textContent = formatTime(video.duration);
         setText('metaDuration', formatTime(video.duration));
         if (!video.videoWidth) {
-          setStageNotice('当前浏览器无法显示这个视频的画面，只能播放声音。这通常是 HEVC/H.265 等编码不受支持导致的，请转码为 H.264 的 MP4 后重试。');
+          showCodecNotice(playlist[currentIndex]);
         }
         syncStaticUi();
       });
@@ -818,12 +1185,7 @@ button:focus-visible,input:focus-visible{outline:2px solid #111;outline-offset:2
         if (video.videoWidth > 0) setStageNotice('');
       });
       video.addEventListener('error', function() {
-        const code = video.error ? video.error.code : 0;
-        let message = '无法播放这个视频。';
-        if (code === 4) message = '当前浏览器不支持这个视频的格式或编码（可能是 HEVC/H.265），请转码为 H.264 的 MP4 后重试。';
-        else if (code === 3) message = '视频解码失败，可能是文件损坏或编码不受支持。';
-        else if (code === 2) message = '视频加载失败，请检查网络后重试。';
-        setStageNotice(message);
+        diagnoseVideoError();
       });
       video.addEventListener('ended', playNext);
       video.addEventListener('play', function() { isPlaying = true; updatePlayBtn(); startProgressLoop(); });
@@ -832,21 +1194,52 @@ button:focus-visible,input:focus-visible{outline:2px solid #111;outline-offset:2
     attachVideoEvents();
   }
 
+  function readErrorDetail(response) {
+    return response.json()
+      .then(function(data) {
+        if (!data || typeof data !== 'object') return '';
+        if (typeof data.message === 'string' && data.message) return data.message;
+        if (typeof data.error === 'string' && data.error) return data.error;
+        return '';
+      })
+      .catch(function() { return ''; });
+  }
+
+  function showVideoLoadError(message) {
+    showEmptyState(ui.loadingState, '⚠️', message, '请检查网络连接后重试；如果仍然失败，请确认部署包含 /api/video/list 接口。');
+    const retry = document.createElement('button');
+    retry.type = 'button';
+    retry.id = 'retryVideoListBtn';
+    retry.className = 'retry-btn';
+    retry.textContent = '重新加载';
+    retry.addEventListener('click', loadVideoList);
+    ui.loadingState.appendChild(retry);
+  }
+
   function loadVideoList() {
-    fetch('/api/video/list', { headers: createAuthHeaders() })
+    if (ui.loadingState) {
+      ui.loadingState.innerHTML = '<div class="loading"><div class="loading-spinner"></div><p>加载中…</p></div>';
+    }
+    fetch('/api/video/list', { headers: createAuthHeaders(), cache: 'no-store' })
       .then(r => {
         if (r.status === 401) {
           showAuthPrompt();
           return null;
         }
         if (r.status === 403) {
-          return r.json().then(() => {
+          return r.json().catch(function() { return null; }).then(() => {
             showEmptyState(ui.loadingState, '\u{1F6AB}', '视频播放器未启用', '请在后台管理 - 其他设置中启用视频播放器');
             return null;
           });
         }
-        if (!r.ok) throw new Error('服务不可用');
-        return r.json();
+        if (!r.ok) {
+          return readErrorDetail(r).then(function(detail) {
+            throw new Error(detail ? '服务不可用：' + detail : '服务不可用（HTTP ' + r.status + '）');
+          });
+        }
+        return r.json().catch(function() {
+          throw new Error('服务返回了无法解析的数据（HTTP ' + r.status + '）');
+        });
       })
       .then(data => {
         if (!data) return;
@@ -863,7 +1256,7 @@ button:focus-visible,input:focus-visible{outline:2px solid #111;outline-offset:2
         loadTrack(0, false);
       })
       .catch(err => {
-        showEmptyState(ui.loadingState, '⚠️', safeText(err && err.message, '加载失败'), '请检查网络连接');
+        showVideoLoadError(safeText(err && err.message, '加载失败'));
       });
   }
 

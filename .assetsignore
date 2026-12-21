@@ -60,6 +60,8 @@ LICENSE
 # 开发目录（测试、文档）禁止部署为站点资源
 test/
 docs/
+tmp/
+logs/
 
 # 压缩文件（Cloudflare 自动压缩，无需上传预压缩的 .gz）
 *.gz

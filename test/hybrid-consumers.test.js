@@ -192,6 +192,14 @@ describe('hybrid index consumers', () => {
             videoBody.files.map(file => file.id),
             [videoNew, videoOld],
         );
+        assert.equal(
+            videoBody.files.find(file => file.id === videoOld).fileSizeBytes,
+            2 * MIB,
+        );
+        assert.equal(
+            videoBody.files.find(file => file.id === videoNew).fileSizeBytes,
+            4 * MIB,
+        );
     });
 
     it('matches emoji media directories and their descendants in the complete D1 path', async () => {

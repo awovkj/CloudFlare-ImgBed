@@ -189,6 +189,7 @@ export async function onRequest(context) {
                 url: `/file/${file.id}`,
                 fileType: file.metadata?.FileType || '',
                 fileSize: file.metadata?.FileSize || 0,
+                fileSizeBytes: resolveFileSizeBytes(file.metadata),
                 timestamp: file.metadata?.TimeStamp || 0,
                 subtitleUrl,
                 posterUrl,
@@ -221,4 +222,14 @@ export async function onRequest(context) {
             headers: { 'Content-Type': 'application/json', ...corsHeaders }
         });
     }
+}
+
+// metadata.FileSize 是历史字段，单位 MB；FileSizeBytes 才是字节数。
+// 两者都下发，前端优先使用 fileSizeBytes，缺失时再按 MB 换算。
+function resolveFileSizeBytes(metadata) {
+    const explicit = Number(metadata?.FileSizeBytes);
+    if (Number.isFinite(explicit) && explicit > 0) return Math.floor(explicit);
+    const mb = Number(metadata?.FileSize);
+    if (Number.isFinite(mb) && mb > 0) return Math.floor(mb * 1024 * 1024);
+    return 0;
 }
